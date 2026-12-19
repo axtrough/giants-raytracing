@@ -26,6 +26,16 @@ REXCVAR_DEFINE_BOOL(rt_shadow_debug, false, "GPU/D3D12",
                     "Every 300 frames read the shadow mask back and log how much of it is lit, "
                     "shadowed or empty")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(rt_ao_rays, 4, "GPU/D3D12",
+                     "Ray traced ambient occlusion rays per scene pixel; 0 turns it off")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_DOUBLE(rt_ao_radius, 2.0, "GPU/D3D12",
+                      "How far an occluder darkens a surface, in the game's view space units")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_DOUBLE(rt_shadow_softness, 2.0, "GPU/D3D12",
+                      "Sun disc angular radius in degrees: how soft ray traced shadow edges get; "
+                      "0 hard")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_DOUBLE(rt_shadow_bias, 0.02, "GPU/D3D12",
                       "How far the shadow ray starts back along the primary ray")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -108,7 +118,7 @@ bool RtShadowPass::Initialize(const ui::d3d12::D3D12Provider& provider) {
 
   D3D12_ROOT_PARAMETER composite_parameters[2] = {};
   composite_parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-  composite_parameters[0].Constants.Num32BitValues = 7;
+  composite_parameters[0].Constants.Num32BitValues = 8;
   composite_parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
   composite_parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
   composite_parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
@@ -180,7 +190,7 @@ void RtShadowPass::Dispatch(DeferredCommandList& commands, D3D12_GPU_VIRTUAL_ADD
         const float* values = static_cast<const float*>(mapped);
         size_t lit = 0, shadow = 0, empty = 0;
         for (size_t i = 0; i < count; ++i) {
-          (values[i] > 0.75f ? lit : values[i] < 0.25f ? shadow : empty)++;
+          (values[i * 2] > 0.75f ? lit : values[i * 2] < 0.25f ? shadow : empty)++;
         }
         done.readback->Unmap(0, nullptr);
         REXLOG_INFO("RtShadowPass: mask {}x{}: {:.1f}% lit, {:.1f}% shadowed, {:.1f}% no surface, "
@@ -219,7 +229,7 @@ void RtShadowPass::Dispatch(DeferredCommandList& commands, D3D12_GPU_VIRTUAL_ADD
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC desc = {};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = uint64_t(width) * height * sizeof(float);
+    desc.Width = uint64_t(width) * height * sizeof(float) * 2;
     desc.Height = 1;
     desc.DepthOrArraySize = 1;
     desc.MipLevels = 1;
@@ -251,6 +261,10 @@ void RtShadowPass::Dispatch(DeferredCommandList& commands, D3D12_GPU_VIRTUAL_ADD
   std::copy(light, light + 3, c.light_direction);
   c.bias = float(REXCVAR_GET(rt_shadow_bias));
   c.max_distance = float(REXCVAR_GET(rt_shadow_max_distance));
+  c.ao_radius = float(REXCVAR_GET(rt_ao_radius));
+  c.ao_rays = uint32_t(std::clamp(REXCVAR_GET(rt_ao_rays), 0, 64));
+  c.sun_radius = std::tan(float(std::clamp(REXCVAR_GET(rt_shadow_softness), 0.0, 20.0)) *
+                          3.14159265f / 180.0f);
   c.width = width;
   c.height = height;
 

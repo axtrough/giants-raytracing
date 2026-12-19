@@ -1,8 +1,8 @@
 #pragma once
 
 // Ray traced shadow mask (src/graphics/shaders/rt_shadow.cs.hlsl): inline RayQuery against the
-// frame's top-level structure from RtAccel. The mask is a buffer of one float per pixel: 1 = lit,
-// 0 = shadow, 0.5 = no surface.
+// frame's top-level structure from RtAccel. The mask is a buffer of two floats per pixel: shadow
+// (1 = lit, 0 = shadow, 0.5 = no surface) and ambient visibility (1 open, 0 occluded).
 //
 // Primary rays replace a depth buffer: one per mask pixel, through the frame's own projection
 // (`clip_to_view`, so the mask covers the scene's viewport exactly). The command processor
@@ -63,6 +63,9 @@ class RtShadowPass {
     float bias;
     float max_distance;
     uint32_t width, height;
+    float ao_radius;
+    uint32_t ao_rays;
+    float sun_radius;
   };
   struct Job {
     RtShadowPass* pass;

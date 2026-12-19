@@ -70,6 +70,10 @@ REXCVAR_DEFINE_DOUBLE(rt_shadow_strength, 0.5, "GPU/D3D12",
                       "How much the ray traced shadows darken the scene: 0 off, 1 black")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_DOUBLE(rt_ao_strength, 0.6, "GPU/D3D12",
+                      "How much ray traced ambient occlusion darkens the scene: 0 off, 1 black")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_INT32(rt_shadow_view, 0, "GPU/D3D12",
                      "Draw the ray traced shadow mask over the picture: 0 off, 1 colour-coded "
                      "(yellow lit, blue shadow, magenta no surface), 2 darken the shadows")
@@ -2578,7 +2582,7 @@ void D3D12CommandProcessor::RtCompositeShadows() {
   const float strength = float(REXCVAR_GET(rt_shadow_strength));
   const RtPreviousDraw& draw = rt_previous_draw_;
   // shortcut: host render targets (RTV path) only; the ROV path has no render target to blend into.
-  if (strength <= 0.0f || !draw.valid || !(draw.bound_render_targets & 0b10) ||
+  if ((strength <= 0.0f && REXCVAR_GET(rt_ao_strength) <= 0.0) || !draw.valid || !(draw.bound_render_targets & 0b10) ||
       !rt_shadow_pass_->mask() ||
       render_target_cache_->GetPath() != RenderTargetCache::Path::kHostRenderTargets) {
     return;
@@ -2611,11 +2615,13 @@ void D3D12CommandProcessor::RtCompositeShadows() {
     float viewport_size[2];
     uint32_t mask_width, mask_height;
     float strength;
+    float ao_strength;
   } constants = {{viewport.TopLeftX, viewport.TopLeftY},
                  {viewport.Width, viewport.Height},
                  rt_shadow_pass_->mask_width(),
                  rt_shadow_pass_->mask_height(),
-                 std::min(strength, 1.0f)};
+                 std::clamp(strength, 0.0f, 1.0f),
+                 std::clamp(float(REXCVAR_GET(rt_ao_strength)), 0.0f, 1.0f)};
   SetExternalGraphicsRootSignature(rt_shadow_pass_->composite_root_signature());
   deferred_command_list_.D3DSetGraphicsRoot32BitConstants(0, sizeof(constants) / sizeof(uint32_t),
                                                           &constants, 0);
@@ -2828,16 +2834,19 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   // Ray tracing: the scene's solid draws (depth-tested and depth-writing; a sky dome is tested
   // but doesn't write) until its resolve stream their host clip positions out, a triangle list.
   uint32_t rt_stream_out_vertices = 0;
-  // shortcut: cut-out draws (alpha test, alpha to coverage, pixel kill: leaf and grass cards) are
-  // left out, since a ray can't see their holes; they cast no shadow. Upgrade with an any-hit
-  // alpha test against their textures.
+  // shortcut: cut-out draws (alpha test, alpha to coverage, pixel kill: leaf and grass cards)
+  // cast no shadow or occlusion. Blending isn't counted: the game fades solid objects between the
+  // camera and the character that way, and they should keep their shadow. Cut-outs cast none
+  // since a ray can't see their holes; camera rays still stop on them. Upgrade with an any-hit
+  // alpha test against their textures. Draws that write no colour (invisible blockers,
+  // depth-only passes) are left out.
   const auto rt_colorcontrol = regs.Get<reg::RB_COLORCONTROL>();
   const bool rt_cutout =
       (rt_colorcontrol.alpha_test_enable &&
        rt_colorcontrol.alpha_func != xenos::CompareFunction::kAlways) ||
       rt_colorcontrol.alpha_to_mask_enable || (pixel_shader && pixel_shader->kills_pixels());
   if (rt_accel_ && !rt_composited_ && normalized_depth_control.z_enable &&
-      normalized_depth_control.z_write_enable && !memexport_used && !rt_cutout &&
+      normalized_depth_control.z_write_enable && !memexport_used && (normalized_color_mask & 0b111) &&
       !primitive_processing_result.IsTessellated()) {
     const uint32_t n = primitive_processing_result.host_draw_vertex_count;
     switch (primitive_processing_result.host_primitive_type) {
@@ -2869,7 +2878,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   }
   if (rt_stream_out_vertices) {
     const D3D12_STREAM_OUTPUT_BUFFER_VIEW view =
-        rt_accel_->AddStreamOutDraw(rt_stream_out_vertices);
+        rt_accel_->AddStreamOutDraw(rt_stream_out_vertices, rt_cutout);
     deferred_command_list_.D3DSOSetTarget(&view);
   }
   if (REXCVAR_GET(async_shader_compilation) &&

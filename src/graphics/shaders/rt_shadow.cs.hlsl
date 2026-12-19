@@ -1,10 +1,12 @@
-// Ray traced shadow mask: one primary ray per pixel from the camera into the scene's top-level
-// structure, then one ray from the hit toward the light. Mask: 1 = lit, 0 = in shadow, 0.5 = the
-// primary ray hit nothing.
+// Ray traced shadow and ambient occlusion mask: one primary ray per pixel from the camera into the
+// scene's top-level structure, then one ray from the hit toward the light and ao_rays short ones
+// over the hemisphere around its normal. Mask, two floats a pixel: shadow (1 = lit, 0 = in shadow,
+// between = fading on faces edge-on to the light,
+// 0.5 = the primary ray hit nothing) and ambient visibility (1 = open, 0 = fully occluded).
 // Built with: dxc -T cs_6_5 -E main -Fh bytecode/d3d12_6_5/rt_shadow_cs.h -Vn rt_shadow_cs
 
 RaytracingAccelerationStructure scene : register(t0);
-RWByteAddressBuffer mask : register(u0);  // one float per pixel, row-major
+RWByteAddressBuffer mask : register(u0);  // float2 per pixel, row-major
 // RtAccel's stream output (host clip xyz, 12 bytes a vertex, a triangle list per geometry) and the
 // byte offset of each geometry in it: the hit triangle, for its normal.
 ByteAddressBuffer positions : register(t1);
@@ -17,7 +19,15 @@ cbuffer Constants : register(b0) {
   float max_distance;
   uint width;
   uint height;
+  float ao_radius;  // how far occluders count, view space units
+  uint ao_rays;     // 0: no ambient occlusion
+  float sun_radius;  // tangent of the sun disc's angular radius: soft shadow edges, 0 hard
 };
+
+// Stable per-pixel noise (interleaved gradient noise): the composite's blur averages it out.
+float Noise(float2 p) {
+  return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715))));
+}
 
 float3 Unproject(float2 ndc, float z) {
   float4 p = mul(float4(ndc, z, 1.0), clip_to_view);
@@ -44,10 +54,12 @@ void main(uint3 id : SV_DispatchThreadID) {
   while (hit_query.Proceed()) {
   }
   float lit = 0.5;
+  float ambient = 1.0;
   if (hit_query.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
     lit = 1.0;
-    uint base = geometry_offsets.Load(hit_query.CommittedGeometryIndex() * 4) +
-                hit_query.CommittedPrimitiveIndex() * 36;
+    uint geometry = geometry_offsets.Load(hit_query.CommittedGeometryIndex() * 4);
+    uint base = (geometry & 0x7FFFFFFFu) + hit_query.CommittedPrimitiveIndex() * 36;
+    bool see_through = (geometry >> 31) != 0;  // leaves: neither shadowed nor occluded here
     float3x4 to_view = hit_query.CommittedObjectToWorld3x4();
     float3 v0 = mul(to_view, float4(asfloat(positions.Load3(base)), 1.0));
     float3 v1 = mul(to_view, float4(asfloat(positions.Load3(base + 12)), 1.0));
@@ -56,24 +68,65 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (dot(normal, direction) > 0.0) {
       normal = -normal;  // the side the camera sees
     }
+    float t_hit = hit_query.CommittedRayT();
+    float3 surface = origin + direction * t_hit + normal * (bias + t_hit * 0.002);
+    // Ambient occlusion: cosine-weighted directions over the hemisphere, rotated per pixel.
+    if (ao_rays && !see_through) {
+      float3 tangent = normalize(abs(normal.y) < 0.99 ? cross(normal, float3(0.0, 1.0, 0.0))
+                                                       : cross(normal, float3(1.0, 0.0, 0.0)));
+      float3 bitangent = cross(normal, tangent);
+      float rotation = Noise(float2(id.xy)) * 6.2831853;
+      float jitter = Noise(float2(id.yx) + 17.0);
+      uint occluded = 0;
+      for (uint i = 0; i < ao_rays; ++i) {
+        float u = (float(i) + jitter) / float(ao_rays);
+        float phi = rotation + float(i) * 2.3999632;  // golden angle
+        float r = sqrt(u);
+        float3 ao_direction = normalize(tangent * (r * cos(phi)) + bitangent * (r * sin(phi)) +
+                                        normal * sqrt(1.0 - u));
+        RayDesc ao_ray;
+        ao_ray.Origin = surface;
+        ao_ray.Direction = ao_direction;
+        ao_ray.TMin = 0.0;
+        ao_ray.TMax = ao_radius;
+        RayQuery<RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> ao_query;
+        ao_query.TraceRayInline(scene, 0, 0xFF, ao_ray);
+        while (ao_query.Proceed()) {
+        }
+        if (ao_query.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+          ++occluded;
+        }
+      }
+      ambient = 1.0 - float(occluded) / float(ao_rays);
+    }
     // Facing away from the light: the game's own lighting already darkens it, and its facets would
     // shadow each other here. Only surfaces facing the light are traced.
-    if (dot(normal, light_direction) > 0.02) {
-      float t = hit_query.CommittedRayT();
+    // Faces turning edge-on to the light fade out of shadow, so low-poly facets near the
+    // terminator don't shadow each other in jagged triangles.
+    float facing = saturate(dot(normal, light_direction) * 4.0);
+    if (!see_through && facing > 0.0) {
       RayDesc shadow;
       // Off the surface along its normal, more with distance (precision falls with it).
-      shadow.Origin = origin + direction * t + normal * (bias + t * 0.002);
-      shadow.Direction = light_direction;
+      shadow.Origin = surface;
+      // A random point on the sun's disc per pixel: penumbras widen with distance from the caster.
+      float3 sun_tangent = normalize(abs(light_direction.y) < 0.99
+                                         ? cross(light_direction, float3(0.0, 1.0, 0.0))
+                                         : cross(light_direction, float3(1.0, 0.0, 0.0)));
+      float3 sun_bitangent = cross(light_direction, sun_tangent);
+      float sun_angle = Noise(float2(id.xy) + 31.0) * 6.2831853;
+      float sun_r = sqrt(Noise(float2(id.yx) + 53.0)) * sun_radius;
+      shadow.Direction = normalize(light_direction + (sun_tangent * cos(sun_angle) +
+                                                      sun_bitangent * sin(sun_angle)) * sun_r);
       shadow.TMin = 0.0;
       shadow.TMax = max_distance;
-      RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> shadow_query;
+      RayQuery<RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> shadow_query;
       shadow_query.TraceRayInline(scene, 0, 0xFF, shadow);
       while (shadow_query.Proceed()) {
       }
       if (shadow_query.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
-        lit = 0.0;
+        lit = 1.0 - facing;
       }
     }
   }
-  mask.Store((id.y * width + id.x) * 4, asuint(lit));
+  mask.Store2((id.y * width + id.x) * 8, asuint(float2(lit, ambient)));
 }

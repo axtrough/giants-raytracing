@@ -109,13 +109,13 @@ bool RtAccel::HasStreamOutSpace(uint32_t vertex_count) const {
          used_bytes_ + Align(uint64_t(vertex_count) * 12, 16) <= kStreamOutBytes;
 }
 
-D3D12_STREAM_OUTPUT_BUFFER_VIEW RtAccel::AddStreamOutDraw(uint32_t vertex_count) {
+D3D12_STREAM_OUTPUT_BUFFER_VIEW RtAccel::AddStreamOutDraw(uint32_t vertex_count, bool see_through) {
   const D3D12_GPU_VIRTUAL_ADDRESS base = stream_out_->GetGPUVirtualAddress();
   D3D12_STREAM_OUTPUT_BUFFER_VIEW view;
   view.BufferLocation = base + used_bytes_;
   view.SizeInBytes = uint64_t(vertex_count) * 12;
   view.BufferFilledSizeLocation = base + kStreamOutBytes + uint64_t(draws_.size()) * 8;
-  draws_.push_back({used_bytes_, vertex_count});
+  draws_.push_back({used_bytes_, vertex_count, see_through});
   used_bytes_ += Align(view.SizeInBytes, 16);
   return view;
 }
@@ -162,7 +162,8 @@ bool RtAccel::BuildFrame(const float clip_from_view[16], DeferredCommandList& co
   for (const Draw& draw : draws_) {
     D3D12_RAYTRACING_GEOMETRY_DESC geometry = {};
     geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
-    geometry.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+    geometry.Flags = draw.see_through ? D3D12_RAYTRACING_GEOMETRY_FLAG_NONE
+                                      : D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
     geometry.Triangles.IndexFormat = DXGI_FORMAT_UNKNOWN;
     geometry.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
     geometry.Triangles.VertexCount = draw.vertex_count / 3 * 3;
@@ -212,7 +213,8 @@ bool RtAccel::BuildFrame(const float clip_from_view[16], DeferredCommandList& co
   ok = ok && SUCCEEDED(job->offsets->Map(0, nullptr, reinterpret_cast<void**>(&offsets)));
   if (ok) {
     for (size_t i = 0; i < job->geometries.size(); ++i) {
-      offsets[i] = uint32_t(job->geometries[i].Triangles.VertexBuffer.StartAddress - base);
+      offsets[i] = uint32_t(job->geometries[i].Triangles.VertexBuffer.StartAddress - base) |
+                   (job->geometries[i].Flags == D3D12_RAYTRACING_GEOMETRY_FLAG_NONE ? 1u << 31 : 0u);
     }
     job->offsets->Unmap(0, nullptr);
   }
@@ -225,8 +227,7 @@ bool RtAccel::BuildFrame(const float clip_from_view[16], DeferredCommandList& co
       instance->Transform[r][3] = -(b[0] * a_inv[0][r] + b[1] * a_inv[1][r] + b[2] * a_inv[2][r]);
     }
     instance->InstanceMask = 0xFF;
-    instance->Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE |
-                      D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_OPAQUE;
+    instance->Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
     instance->AccelerationStructure = job->blas->GetGPUVirtualAddress();
     job->instances->Unmap(0, nullptr);
   }

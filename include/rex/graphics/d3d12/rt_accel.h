@@ -31,7 +31,9 @@ class RtAccel {
   // Stream output for this frame's draws, in order: whether `vertex_count` more output vertices
   // fit, then the target for the draw that got its stream output pipeline.
   bool HasStreamOutSpace(uint32_t vertex_count) const;
-  D3D12_STREAM_OUTPUT_BUFFER_VIEW AddStreamOutDraw(uint32_t vertex_count);
+  // see_through: cut-out or blended (leaves): built non-opaque, so shadow and occlusion rays skip
+  // it (RAY_FLAG_CULL_NON_OPAQUE), and flagged in bit 31 of its geometry offset for camera rays.
+  D3D12_STREAM_OUTPUT_BUFFER_VIEW AddStreamOutDraw(uint32_t vertex_count, bool see_through);
   uint32_t frame_draw_count() const { return uint32_t(draws_.size()); }
 
   // Records the builds from this frame's stream output into `commands` and starts the next
@@ -59,6 +61,7 @@ class RtAccel {
   struct Draw {
     uint64_t offset_bytes;
     uint32_t vertex_count;
+    bool see_through;
   };
   struct Job {
     RtAccel* accel;
