@@ -190,7 +190,7 @@ void RtShadowPass::Dispatch(DeferredCommandList& commands, D3D12_GPU_VIRTUAL_ADD
         const float* values = static_cast<const float*>(mapped);
         size_t lit = 0, shadow = 0, empty = 0;
         for (size_t i = 0; i < count; ++i) {
-          (values[i * 2] > 0.75f ? lit : values[i * 2] < 0.25f ? shadow : empty)++;
+          (values[i * 4] > 0.75f ? lit : values[i * 4] < 0.25f ? shadow : empty)++;
         }
         done.readback->Unmap(0, nullptr);
         REXLOG_INFO("RtShadowPass: mask {}x{}: {:.1f}% lit, {:.1f}% shadowed, {:.1f}% no surface, "
@@ -229,7 +229,7 @@ void RtShadowPass::Dispatch(DeferredCommandList& commands, D3D12_GPU_VIRTUAL_ADD
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC desc = {};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = uint64_t(width) * height * sizeof(float) * 2;
+    desc.Width = uint64_t(width) * height * sizeof(float) * 4;
     desc.Height = 1;
     desc.DepthOrArraySize = 1;
     desc.MipLevels = 1;

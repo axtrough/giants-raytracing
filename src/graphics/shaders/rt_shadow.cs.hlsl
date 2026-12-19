@@ -2,11 +2,12 @@
 // scene's top-level structure, then one ray from the hit toward the light and ao_rays short ones
 // over the hemisphere around its normal. Mask, two floats a pixel: shadow (1 = lit, 0 = in shadow,
 // between = fading on faces edge-on to the light,
-// 0.5 = the primary ray hit nothing) and ambient visibility (1 = open, 0 = fully occluded).
+// 0.5 = the primary ray hit nothing), ambient visibility (1 = open, 0 = fully occluded), view
+// depth of the hit (0 = none, for the composite's depth-aware blur) and one unused.
 // Built with: dxc -T cs_6_5 -E main -Fh bytecode/d3d12_6_5/rt_shadow_cs.h -Vn rt_shadow_cs
 
 RaytracingAccelerationStructure scene : register(t0);
-RWByteAddressBuffer mask : register(u0);  // float2 per pixel, row-major
+RWByteAddressBuffer mask : register(u0);  // float4 per pixel, row-major
 // RtAccel's stream output (host clip xyz, 12 bytes a vertex, a triangle list per geometry) and the
 // byte offset of each geometry in it: the hit triangle, for its normal.
 ByteAddressBuffer positions : register(t1);
@@ -55,6 +56,7 @@ void main(uint3 id : SV_DispatchThreadID) {
   }
   float lit = 0.5;
   float ambient = 1.0;
+  float depth = 0.0;
   if (hit_query.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
     lit = 1.0;
     uint geometry = geometry_offsets.Load(hit_query.CommittedGeometryIndex() * 4);
@@ -69,6 +71,7 @@ void main(uint3 id : SV_DispatchThreadID) {
       normal = -normal;  // the side the camera sees
     }
     float t_hit = hit_query.CommittedRayT();
+    depth = t_hit;
     float3 surface = origin + direction * t_hit + normal * (bias + t_hit * 0.002);
     // Ambient occlusion: cosine-weighted directions over the hemisphere, rotated per pixel.
     if (ao_rays && !see_through) {
@@ -128,5 +131,5 @@ void main(uint3 id : SV_DispatchThreadID) {
       }
     }
   }
-  mask.Store2((id.y * width + id.x) * 8, asuint(float2(lit, ambient)));
+  mask.Store4((id.y * width + id.x) * 16, asuint(float4(lit, ambient, depth, 0.0)));
 }
