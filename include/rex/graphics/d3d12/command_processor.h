@@ -27,6 +27,8 @@
 
 #include <rex/assert.h>
 #include <rex/graphics/command_processor.h>
+#include <rex/graphics/d3d12/rt_accel.h>
+#include <rex/graphics/d3d12/rt_shadow_pass.h>
 #include <rex/graphics/d3d12/deferred_command_list.h>
 #include <rex/graphics/d3d12/graphics_system.h>
 #include <rex/graphics/d3d12/pipeline_cache.h>
@@ -834,6 +836,39 @@ class D3D12CommandProcessor : public CommandProcessor {
 
   // Temporary storage for memexport stream constants used in the draw.
   std::vector<draw_util::MemExportRange> memexport_ranges_;
+
+  // A scene draw with stream output: takes the frame's sun and projection from its constants.
+  void RtNoteSceneDraw(const D3D12Shader& vertex_shader, const D3D12Shader* pixel_shader);
+  // The frame's sun (unit vector toward it, view space) and view -> host clip transform (row
+  // vectors), once found; cleared in IssueSwap.
+  bool rt_has_light_ = false;
+  float rt_light_toward_[3] = {};
+  bool rt_has_projection_ = false;
+  float rt_clip_from_view_[16] = {};
+
+  std::unique_ptr<RtAccel> rt_accel_;
+  std::unique_ptr<RtShadowPass> rt_shadow_pass_;
+  // Shadow composite: multiplies the mask into the scene's render target when the scene pass ends
+  // (its resolve, after enough depth-writing draws), so post effects and the HUD come after.
+  void RtCompositeShadows();
+  struct RtPreviousDraw {
+    bool valid = false;
+    uint32_t bound_render_targets = 0;  // GetLastUpdateBoundRenderTargets
+    uint32_t formats[1 + xenos::kMaxColorRenderTargets] = {};
+    uint32_t sample_count = 1;
+    uint32_t sample_mask = UINT32_MAX;
+    D3D12_VIEWPORT viewport = {};
+  } rt_previous_draw_;
+  uint32_t rt_scene_draws_ = 0;
+  // The last streamed-out draw's viewport: the scene's, which the mask covers.
+  D3D12_VIEWPORT rt_scene_viewport_ = {};
+  bool rt_composited_ = false;
+
+ public:
+  // Null unless rt_accel is on and the GPU has DXR.
+  const RtAccel* GetRtAccel() const { return rt_accel_.get(); }
+  // Null unless rt_accel is on and the GPU has DXR 1.1.
+  RtShadowPass* GetRtShadowPass() { return rt_shadow_pass_.get(); }
 };
 
 }  // namespace rex::graphics::d3d12

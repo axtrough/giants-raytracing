@@ -1358,6 +1358,13 @@ bool PipelineCache::GetCurrentStateDescription(
         break;
     }
   }
+  // Stream output straight from the vertex shader: triangles without a geometry shader only.
+  description_out.rt_stream_out =
+      rt_stream_out_requested_ && !tessellated &&
+      description_out.geometry_shader == PipelineGeometryShader::kNone &&
+      description_out.primitive_topology_type_or_tessellation_mode ==
+          uint32_t(PipelinePrimitiveTopologyType::kTriangle);
+  rt_stream_out_applied_ = description_out.rt_stream_out;
   GeometryShaderKey geometry_shader_key;
   runtime_description_out.geometry_shader =
       GetGeometryShaderKey(
@@ -2913,6 +2920,15 @@ ID3D12PipelineState* PipelineCache::CreateD3D12Pipeline(
            : float(std::max(render_target_cache_.draw_resolution_scale_x(),
                             render_target_cache_.draw_resolution_scale_y())));
   state_desc.RasterizerState.DepthClipEnable = description.depth_clip ? TRUE : FALSE;
+  static const D3D12_SO_DECLARATION_ENTRY kRtStreamOutEntry = {0, "SV_Position", 0, 0, 3, 0};
+  static const UINT kRtStreamOutStride = 12;
+  if (description.rt_stream_out) {
+    state_desc.StreamOutput.pSODeclaration = &kRtStreamOutEntry;
+    state_desc.StreamOutput.NumEntries = 1;
+    state_desc.StreamOutput.pBufferStrides = &kRtStreamOutStride;
+    state_desc.StreamOutput.NumStrides = 1;
+    state_desc.StreamOutput.RasterizedStream = 0;
+  }
   uint32_t msaa_sample_count = uint32_t(1) << uint32_t(description.host_msaa_samples);
   if (edram_rov_used) {
     // Only 1, 4, 8 and (not on all GPUs) 16 are allowed, using sample 0 as 0

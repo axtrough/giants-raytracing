@@ -119,6 +119,10 @@ void DeferredCommandList::ExecuteStream(const std::vector<uintmax_t>& command_st
         auto view = reinterpret_cast<const D3D12_INDEX_BUFFER_VIEW*>(stream);
         command_list->IASetIndexBuffer(view->Format != DXGI_FORMAT_UNKNOWN ? view : nullptr);
       } break;
+      case Command::kD3DSOSetTarget: {
+        auto view = reinterpret_cast<const D3D12_STREAM_OUTPUT_BUFFER_VIEW*>(stream);
+        command_list->SOSetTargets(0, 1, view->BufferLocation ? view : nullptr);
+      } break;
       case Command::kD3DIASetPrimitiveTopology: {
         command_list->IASetPrimitiveTopology(
             *reinterpret_cast<const D3D12_PRIMITIVE_TOPOLOGY*>(stream));
@@ -259,6 +263,11 @@ void DeferredCommandList::ExecuteStream(const std::vector<uintmax_t>& command_st
         const char* label_name = reinterpret_cast<const char*>(
             reinterpret_cast<const uint8_t*>(stream) + sizeof(DebugMarkerHeader));
         command_list->BeginEvent(1, label_name, static_cast<UINT>(args.label_length + 1));
+      } break;
+      case Command::kCallback: {
+        auto& args = *reinterpret_cast<const CallbackArguments*>(stream);
+        args.function(command_list, args.context);
+        current_pipeline_state = nullptr;  // the callback may have bound its own
       } break;
       case Command::kEndDebugMarker: {
         command_list->EndEvent();

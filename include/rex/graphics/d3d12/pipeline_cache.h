@@ -83,6 +83,11 @@ class PipelineCache {
 
   // If draw_util::IsRasterizationPotentiallyDone is false, the pixel shader
   // MUST be made nullptr BEFORE calling this!
+  // Asks for rt_stream_out in the next ConfigurePipeline; whether it got it (only a plain vertex
+  // shader drawing triangles can) is rt_stream_out_applied() after.
+  void SetNextRtStreamOut(bool requested) { rt_stream_out_requested_ = requested; }
+  bool rt_stream_out_applied() const { return rt_stream_out_applied_; }
+
   bool ConfigurePipeline(D3D12Shader::D3D12Translation* vertex_shader,
                          D3D12Shader::D3D12Translation* pixel_shader,
                          const PrimitiveProcessor::ProcessingResult& primitive_processing_result,
@@ -223,6 +228,9 @@ class PipelineCache {
     uint32_t stencil_read_mask : 8;                   // 27
     // A draw at 1x under draw_resolution_scale_threshold: slope-scaled depth bias unscaled.
     uint32_t resolution_scale_native : 1;             // 28
+    // Ray tracing: the vertex shader's host clip-space positions (xyz) also go to stream output
+    // slot 0, 12 bytes a vertex, a triangle list (RtAccel builds its structure from them).
+    uint32_t rt_stream_out : 1;                       // 29
 
     uint32_t stencil_write_mask : 8;                   // 8
     xenos::StencilOp stencil_front_fail_op : 3;        // 11
@@ -439,6 +447,8 @@ class PipelineCache {
   // creation_request_cond_ when set.
   size_t creation_threads_shutdown_from_ = SIZE_MAX;
   std::vector<std::unique_ptr<rex::thread::Thread>> creation_threads_;
+  bool rt_stream_out_requested_ = false;
+  bool rt_stream_out_applied_ = false;
 };
 
 }  // namespace rex::graphics::d3d12

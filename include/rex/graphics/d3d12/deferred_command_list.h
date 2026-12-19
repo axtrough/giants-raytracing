@@ -115,6 +115,16 @@ class DeferredCommandList {
     args.num_bytes = num_bytes;
   }
 
+  // Runs function(command_list, context) when the stream is replayed, which may be on the
+  // submit thread after the caller has moved on: context must stay valid until the submission
+  // has completed.
+  void D3DCallback(void (*function)(ID3D12GraphicsCommandList*, void*), void* context) {
+    auto& args = *reinterpret_cast<CallbackArguments*>(
+        WriteCommand(Command::kCallback, sizeof(CallbackArguments)));
+    args.function = function;
+    args.context = context;
+  }
+
   void D3DCopyResource(ID3D12Resource* dst_resource, ID3D12Resource* src_resource) {
     auto& args = *reinterpret_cast<D3DCopyResourceArguments*>(
         WriteCommand(Command::kD3DCopyResource, sizeof(D3DCopyResourceArguments)));
@@ -207,6 +217,13 @@ class DeferredCommandList {
     args.num_queries = num_queries;
     args.destination_buffer = destination_buffer;
     args.aligned_destination_buffer_offset = aligned_destination_buffer_offset;
+  }
+
+  // Stream output slot 0 only (RtAccel); null unbinds it.
+  void D3DSOSetTarget(const D3D12_STREAM_OUTPUT_BUFFER_VIEW* view) {
+    auto& args = *reinterpret_cast<D3D12_STREAM_OUTPUT_BUFFER_VIEW*>(
+        WriteCommand(Command::kD3DSOSetTarget, sizeof(D3D12_STREAM_OUTPUT_BUFFER_VIEW)));
+    args = view ? *view : D3D12_STREAM_OUTPUT_BUFFER_VIEW{};
   }
 
   void D3DIASetIndexBuffer(const D3D12_INDEX_BUFFER_VIEW* view) {
@@ -480,6 +497,7 @@ class DeferredCommandList {
     kD3DEndQuery,
     kD3DResolveQueryData,
     kD3DIASetIndexBuffer,
+    kD3DSOSetTarget,
     kD3DIASetPrimitiveTopology,
     kD3DIASetVertexBuffers,
     kD3DOMSetBlendFactor,
@@ -507,6 +525,7 @@ class DeferredCommandList {
     kBeginDebugMarker,
     kEndDebugMarker,
     kInsertDebugMarker,
+    kCallback,
   };
 
   struct CommandHeader {
@@ -581,6 +600,11 @@ class DeferredCommandList {
     UINT start_index_location;
     INT base_vertex_location;
     UINT start_instance_location;
+  };
+
+  struct CallbackArguments {
+    void (*function)(ID3D12GraphicsCommandList* command_list, void* context);
+    void* context;
   };
 
   struct D3DDrawInstancedArguments {

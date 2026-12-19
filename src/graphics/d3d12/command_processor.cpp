@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <cmath>
 #include <algorithm>
 #include <chrono>
 #include <cstdarg>
@@ -45,6 +46,34 @@ REXCVAR_DECLARE(bool, present_use_actual_aspect);
 REXCVAR_DECLARE(std::string, resolution);
 // Defined in d3d12/pipeline_cache.cpp.
 REXCVAR_DECLARE(bool, d3d12_await_pipelines_at_submission_end);
+
+REXCVAR_DEFINE_BOOL(rt_accel, false, "GPU/D3D12",
+                    "Ray traced shadows: the scene's draws stream their positions out into an "
+                    "acceleration structure built on the GPU every frame (needs DXR 1.1)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(rt_game_shadow_pitch, 960, "GPU/D3D12",
+                     "With rt_accel, the game's own shadows are hidden: draws into its shadow map "
+                     "(a render target this many pixels wide, without depth) are skipped, so the "
+                     "map stays at its clear colour, lit. Giants: 960. 0 keeps them")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(rt_wvp_register, 0, "GPU/D3D12",
+                     "First vertex shader float constant of the world-view-projection matrix (row "
+                     "vectors, 4 registers); with rt_world_view_register it gives the projection. "
+                     "Giants: 0")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(rt_world_view_register, 8, "GPU/D3D12",
+                     "First vertex shader float constant of the world-view matrix (row vectors, 4 "
+                     "registers). Giants: 8")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_DOUBLE(rt_shadow_strength, 0.5, "GPU/D3D12",
+                      "How much the ray traced shadows darken the scene: 0 off, 1 black")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_INT32(rt_shadow_view, 0, "GPU/D3D12",
+                     "Draw the ray traced shadow mask over the picture: 0 off, 1 colour-coded "
+                     "(yellow lit, blue shadow, magenta no surface), 2 darken the shadows")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_BOOL(d3d12_bindless, true, "GPU/D3D12", "Use bindless resources where available")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
@@ -353,7 +382,8 @@ ID3D12RootSignature* D3D12CommandProcessor::GetRootSignature(const DxbcShader* v
   desc.pParameters = parameters;
   desc.NumStaticSamplers = 0;
   desc.pStaticSamplers = nullptr;
-  desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+  // Stream output: RtAccel's scene draws use these root signatures too.
+  desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT;
 
   // Base parameters.
 
@@ -1049,7 +1079,7 @@ bool D3D12CommandProcessor::SetupContext() {
     root_signature_bindless_desc.pParameters = root_parameters_bindless;
     root_signature_bindless_desc.NumStaticSamplers = 0;
     root_signature_bindless_desc.pStaticSamplers = nullptr;
-    root_signature_bindless_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+    root_signature_bindless_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT;
     // Fetch constants.
     {
       auto& parameter = root_parameters_bindless[kRootParameter_Bindless_FetchConstants];
@@ -1799,6 +1829,8 @@ void D3D12CommandProcessor::ShutdownContext() {
   shared_memory_.reset();
 
   deferred_command_list_.Reset();
+  rt_shadow_pass_.reset();
+  rt_accel_.reset();
   ui::d3d12::util::ReleaseAndNull(command_list_1_);
   ui::d3d12::util::ReleaseAndNull(command_list_);
   ClearCommandAllocatorCache();
@@ -2014,6 +2046,31 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
   // coordinates and came out green on the right and bottom). Once per frame, every vertex buffer is
   // requested again.
   InvalidateAllVertexBufferResidency();
+  if (REXCVAR_GET(rt_accel)) {
+    if (!rt_accel_) {
+      const auto& provider = GetD3D12Provider();
+      auto accel = std::make_unique<RtAccel>();
+      auto pass = std::make_unique<RtShadowPass>();
+      if (accel->Initialize(provider.GetDevice(), provider.GetRaytracingTier()) &&
+          pass->Initialize(provider)) {
+        rt_accel_ = std::move(accel);
+        rt_shadow_pass_ = std::move(pass);
+      } else {
+        REXGPU_WARN("rt_accel: the GPU has no DXR 1.1 support, turning it off");
+        REXCVAR_SET(rt_accel, false);
+      }
+    }
+    // A frame without a composite still streamed out: clear that for the next one.
+    if (rt_accel_ && rt_accel_->frame_draw_count() && BeginSubmission(true)) {
+      rt_accel_->BuildFrame(nullptr, deferred_command_list_, submission_current_,
+                            submission_completed_);
+    }
+  }
+  rt_has_light_ = false;
+  rt_has_projection_ = false;
+  rt_scene_draws_ = 0;
+  rt_composited_ = false;
+  rt_previous_draw_.valid = false;
   // A new frame gets the whole pipeline_wait_budget_ms again.
   pipeline_wait_used_us_ = 0;
 
@@ -2381,6 +2438,38 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
                                 apply_gamma_dest_initial_state);
         }
 
+        // rt_shadow_view: the shadow mask over the final image, to check it by eye.
+        const int32_t rt_view_mode = REXCVAR_GET(rt_shadow_view);
+        if (rt_view_mode > 0 && rt_shadow_pass_ && rt_shadow_pass_->mask() &&
+            rt_shadow_pass_->overlay_pipeline()) {
+          ui::d3d12::util::DescriptorCpuGpuHandlePair overlay_output;
+          if (RequestOneUseSingleViewDescriptors(1, &overlay_output)) {
+            PushTransitionBarrier(guest_output_resource,
+                                  ui::d3d12::D3D12Presenter::kGuestOutputInternalState,
+                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            D3D12_UNORDERED_ACCESS_VIEW_DESC overlay_uav_desc = {};
+            overlay_uav_desc.Format = ui::d3d12::D3D12Presenter::kGuestOutputFormat;
+            overlay_uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            device->CreateUnorderedAccessView(guest_output_resource, nullptr, &overlay_uav_desc,
+                                              overlay_output.first);
+            const uint32_t overlay_constants[5] = {
+                guest_output_width, guest_output_height, rt_shadow_pass_->mask_width(),
+                rt_shadow_pass_->mask_height(), uint32_t(rt_view_mode)};
+            deferred_command_list_.D3DSetComputeRootSignature(
+                rt_shadow_pass_->overlay_root_signature());
+            deferred_command_list_.D3DSetComputeRoot32BitConstants(0, 5, overlay_constants, 0);
+            deferred_command_list_.D3DSetComputeRootUnorderedAccessView(
+                1, rt_shadow_pass_->mask()->GetGPUVirtualAddress());
+            deferred_command_list_.D3DSetComputeRootDescriptorTable(2, overlay_output.second);
+            SetExternalPipeline(rt_shadow_pass_->overlay_pipeline());
+            SubmitBarriers();
+            deferred_command_list_.D3DDispatch((guest_output_width + 7) / 8,
+                                               (guest_output_height + 7) / 8, 1);
+            PushTransitionBarrier(guest_output_resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                  ui::d3d12::D3D12Presenter::kGuestOutputInternalState);
+          }
+        }
+
         // Need to submit all the commands before giving the image back to the
         // presenter so it can submit its own commands for displaying it to the
         // queue. With the submit thread, the presenter's signal for the image goes
@@ -2418,6 +2507,189 @@ void D3D12CommandProcessor::OnPrimaryBufferEnd() {
 Shader* D3D12CommandProcessor::LoadShader(xenos::ShaderType shader_type, uint32_t guest_address,
                                           const uint32_t* host_address, uint32_t dword_count) {
   return pipeline_cache_->LoadShader(shader_type, host_address, dword_count);
+}
+
+namespace {
+
+// Row-major 4x4 inverse (Gauss-Jordan with partial pivoting); false when singular.
+bool RtInvert4x4(const float m[16], float out[16]) {
+  double a[4][8];
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) {
+      a[r][c] = m[r * 4 + c];
+      a[r][c + 4] = r == c ? 1.0 : 0.0;
+    }
+  }
+  for (int c = 0; c < 4; ++c) {
+    int pivot = c;
+    for (int r = c + 1; r < 4; ++r) {
+      if (std::fabs(a[r][c]) > std::fabs(a[pivot][c])) pivot = r;
+    }
+    if (!(std::fabs(a[pivot][c]) > 1e-12)) return false;
+    std::swap(a[c], a[pivot]);
+    const double inv = 1.0 / a[c][c];
+    for (int k = 0; k < 8; ++k) a[c][k] *= inv;
+    for (int r = 0; r < 4; ++r) {
+      if (r == c) continue;
+      const double f = a[r][c];
+      for (int k = 0; k < 8; ++k) a[r][k] -= f * a[c][k];
+    }
+  }
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) out[r * 4 + c] = float(a[r][c + 4]);
+  }
+  return true;
+}
+
+void RtMultiply4x4(const float a[16], const float b[16], float out[16]) {
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) {
+      float sum = 0.0f;
+      for (int k = 0; k < 4; ++k) sum += a[r * 4 + k] * b[k * 4 + c];
+      out[r * 4 + c] = sum;
+    }
+  }
+}
+
+}  // namespace
+
+void D3D12CommandProcessor::RtCompositeShadows() {
+  // This frame's structure and mask, traced now: the composite matches the frame it goes into.
+  float clip_to_view[16];
+  const bool traced =
+      rt_has_projection_ && RtInvert4x4(rt_clip_from_view_, clip_to_view) &&
+      rt_accel_->BuildFrame(rt_clip_from_view_, deferred_command_list_, submission_current_,
+                            submission_completed_);
+  if (!traced && rt_accel_->frame_draw_count()) {
+    rt_accel_->BuildFrame(nullptr, deferred_command_list_, submission_current_,
+                          submission_completed_);
+  }
+  if (!traced) return;
+  rt_shadow_pass_->Dispatch(deferred_command_list_, rt_accel_->tlas_address(),
+                            submission_current_, submission_completed_,
+                            rt_has_light_ ? rt_light_toward_ : nullptr, clip_to_view,
+                            uint32_t(rt_scene_viewport_.Width), uint32_t(rt_scene_viewport_.Height),
+                            rt_accel_->stream_out_address(), rt_accel_->geometry_offsets_address());
+  rt_accel_->FinishFrame(deferred_command_list_);
+  // Both bound compute pipelines of their own: the guest's must be set again.
+  current_guest_pipeline_ = nullptr;
+  current_external_pipeline_ = nullptr;
+
+  const float strength = float(REXCVAR_GET(rt_shadow_strength));
+  const RtPreviousDraw& draw = rt_previous_draw_;
+  // shortcut: host render targets (RTV path) only; the ROV path has no render target to blend into.
+  if (strength <= 0.0f || !draw.valid || !(draw.bound_render_targets & 0b10) ||
+      !rt_shadow_pass_->mask() ||
+      render_target_cache_->GetPath() != RenderTargetCache::Path::kHostRenderTargets) {
+    return;
+  }
+  const DXGI_FORMAT color_format = render_target_cache_->GetColorDrawDXGIFormat(
+      xenos::ColorRenderTargetFormat(draw.formats[1]));
+  const DXGI_FORMAT depth_format =
+      (draw.bound_render_targets & 1)
+          ? D3D12RenderTargetCache::GetDepthDSVDXGIFormat(
+                xenos::DepthRenderTargetFormat(draw.formats[0]))
+          : DXGI_FORMAT_UNKNOWN;
+  ID3D12PipelineState* pipeline = rt_shadow_pass_->GetCompositePipeline(
+      color_format, depth_format, draw.sample_count, draw.sample_mask);
+  const D3D12_VIEWPORT& viewport = rt_scene_viewport_;
+  if (!pipeline || viewport.Width <= 0.0f || viewport.Height <= 0.0f) {
+    return;
+  }
+  // The last draw may have had another viewport or a small scissor: the scene's for this one.
+  deferred_command_list_.RSSetViewport(viewport);
+  ff_viewport_update_needed_ = true;
+  D3D12_RECT scissor;
+  scissor.left = LONG(viewport.TopLeftX);
+  scissor.top = LONG(viewport.TopLeftY);
+  scissor.right = LONG(viewport.TopLeftX + viewport.Width);
+  scissor.bottom = LONG(viewport.TopLeftY + viewport.Height);
+  deferred_command_list_.RSSetScissorRect(scissor);
+  ff_scissor_update_needed_ = true;
+  struct {
+    float viewport_origin[2];
+    float viewport_size[2];
+    uint32_t mask_width, mask_height;
+    float strength;
+  } constants = {{viewport.TopLeftX, viewport.TopLeftY},
+                 {viewport.Width, viewport.Height},
+                 rt_shadow_pass_->mask_width(),
+                 rt_shadow_pass_->mask_height(),
+                 std::min(strength, 1.0f)};
+  SetExternalGraphicsRootSignature(rt_shadow_pass_->composite_root_signature());
+  deferred_command_list_.D3DSetGraphicsRoot32BitConstants(0, sizeof(constants) / sizeof(uint32_t),
+                                                          &constants, 0);
+  deferred_command_list_.D3DSetGraphicsRootUnorderedAccessView(
+      1, rt_shadow_pass_->mask()->GetGPUVirtualAddress());
+  SetExternalPipeline(pipeline);
+  if (primitive_topology_ != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) {
+    primitive_topology_ = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+    deferred_command_list_.D3DIASetPrimitiveTopology(primitive_topology_);
+  }
+  SubmitBarriers();
+  deferred_command_list_.D3DDrawInstanced(3, 1, 0, 0);
+  static uint32_t composite_count = 0;
+  if (composite_count++ % 300 == 0) {
+    REXLOG_INFO("RtShadowPass: composite after {} scene draws ({} streamed vertices) into format "
+                "{}, {} samples, viewport {:.0f},{:.0f} {:.0f}x{:.0f}",
+                rt_scene_draws_, rt_accel_->last_vertex_count(), uint32_t(color_format),
+                draw.sample_count,
+                viewport.TopLeftX, viewport.TopLeftY, viewport.Width,
+                viewport.Height);
+  }
+}
+
+
+void D3D12CommandProcessor::RtNoteSceneDraw(const D3D12Shader& vertex_shader,
+                                            const D3D12Shader* pixel_shader) {
+  const RegisterFile& regs = *register_file_;
+  // Giants' lit pixel shaders get three light directions as unit vectors with w = -0.0027, light 0
+  // (the sun) in the lowest register, in view space (found in a RenderDoc capture, 2026-12-19).
+  if (pixel_shader && !rt_has_light_) {
+    const Shader::ConstantRegisterMap& ps_map = pixel_shader->constant_register_map();
+    for (uint32_t i = 0; i < 256 && !rt_has_light_; ++i) {
+      if (!(ps_map.float_bitmap[i >> 6] & (uint64_t(1) << (i & 63)))) continue;
+      float v[4];
+      std::memcpy(v, &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + 4 * (256 + i)], sizeof(v));
+      const float length = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+      if (std::fabs(length - 1.0f) < 0.01f && v[3] < 0.0f && v[3] > -0.01f) {
+        rt_has_light_ = true;
+        for (int k = 0; k < 3; ++k) rt_light_toward_[k] = -v[k] / length;
+      }
+    }
+  }
+
+  // The projection: world-view-projection after the inverse of world-view, from the first draw
+  // that has both, then Xenia's NDC scale and offset (host = guest * N), which every scene draw
+  // shares. Stream output is in host clip space, so this is what maps it back to view space.
+  if (rt_has_projection_) return;
+  const int32_t wvp_reg = REXCVAR_GET(rt_wvp_register);
+  const int32_t wv_reg = REXCVAR_GET(rt_world_view_register);
+  if (wvp_reg < 0 || wv_reg < 0 || wvp_reg > 252 || wv_reg > 252) return;
+  const Shader::ConstantRegisterMap& map = vertex_shader.constant_register_map();
+  for (int32_t r : {wvp_reg, wv_reg}) {
+    for (int32_t i = r; i < r + 4; ++i) {
+      if (!(map.float_bitmap[i >> 6] & (uint64_t(1) << (i & 63)))) return;
+    }
+  }
+  float wvp[16], wv[16], wv_inv[16], p[16];
+  std::memcpy(wvp, &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + 4 * wvp_reg], sizeof(wvp));
+  std::memcpy(wv, &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + 4 * wv_reg], sizeof(wv));
+  // World-view must be rigid with the translation in the last row (row vectors): else these
+  // registers hold something else in this shader.
+  if (std::fabs(wv[3]) > 1e-3f || std::fabs(wv[7]) > 1e-3f || std::fabs(wv[11]) > 1e-3f ||
+      std::fabs(wv[15] - 1.0f) > 1e-3f || !RtInvert4x4(wv, wv_inv)) {
+    return;
+  }
+  RtMultiply4x4(wv_inv, wvp, p);
+  float n[16] = {};
+  for (int k = 0; k < 3; ++k) {
+    n[k * 4 + k] = system_constants_.ndc_scale[k];
+    n[12 + k] = system_constants_.ndc_offset[k];
+  }
+  n[15] = 1.0f;
+  RtMultiply4x4(p, n, rt_clip_from_view_);
+  rt_has_projection_ = true;
 }
 
 bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint32_t index_count,
@@ -2516,6 +2788,16 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   uint32_t normalized_color_mask =
       pixel_shader ? draw_util::GetNormalizedColorMask(regs, pixel_shader->writes_color_targets())
                    : 0;
+  // The ray traced shadows replace the game's: its shadow map's casters aren't drawn, while its
+  // clear (a rectangle) still is, so the map is left all lit.
+  // shortcut: told apart by the target's width alone (Giants' map is the only 960-wide target
+  // seen in a frame); another game or a menu with that width loses its draws too.
+  if (rt_accel_ && !normalized_depth_control.z_enable &&
+      primitive_type != xenos::PrimitiveType::kRectangleList &&
+      int32_t(regs.Get<reg::RB_SURFACE_INFO>().surface_pitch) ==
+          REXCVAR_GET(rt_game_shadow_pitch)) {
+    return true;
+  }
   render_target_cache_->SetNextUpdatePixelShader(pixel_shader);
   if (!render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
                                     normalized_color_mask, *vertex_shader)) {
@@ -2543,6 +2825,37 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   } else {
     bound_depth_and_color_render_target_bits = 0;
   }
+  // Ray tracing: the scene's solid draws (depth-tested and depth-writing; a sky dome is tested
+  // but doesn't write) until its resolve stream their host clip positions out, a triangle list.
+  uint32_t rt_stream_out_vertices = 0;
+  // shortcut: cut-out draws (alpha test, alpha to coverage, pixel kill: leaf and grass cards) are
+  // left out, since a ray can't see their holes; they cast no shadow. Upgrade with an any-hit
+  // alpha test against their textures.
+  const auto rt_colorcontrol = regs.Get<reg::RB_COLORCONTROL>();
+  const bool rt_cutout =
+      (rt_colorcontrol.alpha_test_enable &&
+       rt_colorcontrol.alpha_func != xenos::CompareFunction::kAlways) ||
+      rt_colorcontrol.alpha_to_mask_enable || (pixel_shader && pixel_shader->kills_pixels());
+  if (rt_accel_ && !rt_composited_ && normalized_depth_control.z_enable &&
+      normalized_depth_control.z_write_enable && !memexport_used && !rt_cutout &&
+      !primitive_processing_result.IsTessellated()) {
+    const uint32_t n = primitive_processing_result.host_draw_vertex_count;
+    switch (primitive_processing_result.host_primitive_type) {
+      case xenos::PrimitiveType::kTriangleList:
+        rt_stream_out_vertices = n / 3 * 3;
+        break;
+      case xenos::PrimitiveType::kTriangleStrip:
+      case xenos::PrimitiveType::kTriangleFan:
+        rt_stream_out_vertices = n >= 3 ? (n - 2) * 3 : 0;
+        break;
+      default:
+        break;
+    }
+    if (!rt_accel_->HasStreamOutSpace(rt_stream_out_vertices)) {
+      rt_stream_out_vertices = 0;
+    }
+  }
+  pipeline_cache_->SetNextRtStreamOut(rt_stream_out_vertices != 0);
   void* pipeline_handle;
   ID3D12RootSignature* root_signature;
   if (!pipeline_cache_->ConfigurePipeline(
@@ -2550,6 +2863,14 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
           normalized_depth_control, normalized_color_mask, bound_depth_and_color_render_target_bits,
           bound_depth_and_color_render_target_formats, &pipeline_handle, &root_signature)) {
     return false;
+  }
+  if (!pipeline_cache_->rt_stream_out_applied()) {
+    rt_stream_out_vertices = 0;
+  }
+  if (rt_stream_out_vertices) {
+    const D3D12_STREAM_OUTPUT_BUFFER_VIEW view =
+        rt_accel_->AddStreamOutDraw(rt_stream_out_vertices);
+    deferred_command_list_.D3DSOSetTarget(&view);
   }
   if (REXCVAR_GET(async_shader_compilation) &&
       pipeline_cache_->GetD3D12PipelineByHandle(pipeline_handle) == nullptr) {
@@ -2676,6 +2997,26 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   // Update viewport, scissor, blend factor and stencil reference.
   UpdateFixedFunctionState(viewport_info, scissor, primitive_polygonal, normalized_depth_control,
                            normalized_color_mask);
+
+  if (rt_shadow_pass_) {
+    rt_previous_draw_.bound_render_targets =
+        render_target_cache_->GetLastUpdateBoundRenderTargets(rt_previous_draw_.formats);
+    // The same sample count rules as the pipeline cache's for host render targets.
+    const uint32_t samples = uint32_t(1)
+                             << uint32_t(regs.Get<reg::RB_SURFACE_INFO>().msaa_samples);
+    const bool fake_2x = samples == 2 && !render_target_cache_->msaa_2x_supported();
+    rt_previous_draw_.sample_count = fake_2x ? 4 : samples;
+    rt_previous_draw_.sample_mask = fake_2x ? 0b1001 : UINT32_MAX;
+    rt_previous_draw_.viewport = ff_viewport_;
+    rt_previous_draw_.valid = true;
+    if (rt_stream_out_vertices) {
+      rt_scene_viewport_ = ff_viewport_;
+    }
+    if (normalized_depth_control.z_enable && normalized_depth_control.z_write_enable &&
+        (rt_previous_draw_.bound_render_targets & 0b10)) {
+      ++rt_scene_draws_;
+    }
+  }
 
   // Update system constants before uploading them.
   // TODO(Triang3l): With ROV, pass the disabled render target mask for safety.
@@ -2841,6 +3182,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   // Must not call anything that may change the primitive topology from now on!
 
   // Draw.
+  D3D12_GPU_VIRTUAL_ADDRESS rt_index_address = 0;
   if (primitive_processing_result.index_buffer_type ==
       PrimitiveProcessor::ProcessedIndexBufferType::kNone) {
     if (memexport_used) {
@@ -2902,6 +3244,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
         return false;
     }
     deferred_command_list_.D3DIASetIndexBuffer(&index_buffer_view);
+    rt_index_address = index_buffer_view.BufferLocation;
     if (memexport_used) {
       shared_memory_->UseForWriting();
     } else {
@@ -2915,6 +3258,10 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
     if (scratch_index_buffer != nullptr) {
       ReleaseScratchGPUBuffer(scratch_index_buffer, D3D12_RESOURCE_STATE_INDEX_BUFFER);
     }
+  }
+
+  if (rt_stream_out_vertices) {
+    RtNoteSceneDraw(*vertex_shader, pixel_shader);
   }
 
   if (memexport_used) {
@@ -3099,6 +3446,14 @@ bool D3D12CommandProcessor::IssueCopy() {
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
   if (!BeginSubmission(true)) {
     return false;
+  }
+  // The scene pass ends with its resolve (the copy out of EDRAM the game then post-processes):
+  // the shadows go in just before it, while the last scene draw's render targets are still bound.
+  // shortcut: the first resolve after 50 depth-writing draws, which fits Giants' frame (its shadow
+  // map and post passes don't write depth); other games need a better cue.
+  if (rt_accel_ && !rt_composited_ && rt_scene_draws_ >= 50) {
+    rt_composited_ = true;
+    RtCompositeShadows();
   }
   ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(d3d12_readback_resolve));
   if (readback_mode == ReadbackResolveMode::kDisabled) {
