@@ -78,9 +78,14 @@ REXCVAR_DEFINE_DOUBLE(rt_gi_strength, 0.5, "GPU/D3D12",
                       "How much ray traced bounce light (GI) adds: 0 off")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(rt_log_light_constants, false, "GPU/D3D12",
+                    "Log the pixel constants of the first few scene shaders (finding lights)");
+
 REXCVAR_DEFINE_INT32(rt_shadow_view, 0, "GPU/D3D12",
-                     "Draw the ray traced shadow mask over the picture: 0 off, 1 colour-coded "
-                     "(yellow lit, blue shadow, magenta no surface), 2 darken the shadows")
+                     "Ray tracing debug view over the picture: 0 off, 1 shadow mask colour-coded "
+                     "(yellow lit, blue shadow, magenta no surface), 2 darken the shadows, 3 bounce "
+                     "light (GI), 4 ambient occlusion, 5 hit depth, 6 shadow, GI, AO and depth in "
+                     "quadrants")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_BOOL(d3d12_bindless, true, "GPU/D3D12", "Use bindless resources where available")
@@ -2693,6 +2698,23 @@ void D3D12CommandProcessor::RtCompositeShadows() {
 void D3D12CommandProcessor::RtNoteSceneDraw(const D3D12Shader& vertex_shader,
                                             const D3D12Shader* pixel_shader) {
   const RegisterFile& regs = *register_file_;
+  // Diagnostic: the pixel constants of the first few lit shaders, with register numbers.
+  if (pixel_shader && REXCVAR_GET(rt_log_light_constants)) {
+    static std::vector<uint64_t> logged;
+    const uint64_t hash = pixel_shader->ucode_data_hash();
+    const Shader::ConstantRegisterMap& ps_map = pixel_shader->constant_register_map();
+    if (logged.size() < 6 && std::find(logged.begin(), logged.end(), hash) == logged.end()) {
+      logged.push_back(hash);
+      std::string text;
+      for (uint32_t i = 0; i < 256; ++i) {
+        if (!(ps_map.float_bitmap[i >> 6] & (uint64_t(1) << (i & 63)))) continue;
+        float v[4];
+        std::memcpy(v, &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + 4 * (256 + i)], sizeof(v));
+        text += fmt::format(" c{}=({:.3f} {:.3f} {:.3f} {:.3f})", i, v[0], v[1], v[2], v[3]);
+      }
+      REXLOG_INFO("RtLight: pixel shader {:016X}:{}", hash, text);
+    }
+  }
   // Giants' lit pixel shaders get three light directions as unit vectors with w = -0.0027, light 0
   // (the sun) in the lowest register, in view space (found in a RenderDoc capture, 2026-12-19).
   if (pixel_shader && !rt_has_light_) {
