@@ -123,7 +123,7 @@ D3D12_STREAM_OUTPUT_BUFFER_VIEW RtAccel::AddStreamOutDraw(uint32_t vertex_count,
   view.SizeInBytes = uint64_t(vertex_count) * kVertexStride;
   view.BufferFilledSizeLocation = base + kStreamOutBytes + uint64_t(draws_.size()) * 8;
   Draw draw = {used_bytes_, vertex_count, see_through, has_normal, {},
-               mirror,      RT_NO_TEXTURE, RT_NO_TEXTURE, RT_NO_TEXTURE, 0, false};
+               mirror,      RT_NO_TEXTURE, RT_NO_TEXTURE, RT_NO_TEXTURE, RT_NO_TEXTURE, 0, false};
   std::memcpy(draw.light, light, sizeof(draw.light));
   draws_.push_back(draw);
   used_bytes_ += Align(view.SizeInBytes, 16);
@@ -131,11 +131,12 @@ D3D12_STREAM_OUTPUT_BUFFER_VIEW RtAccel::AddStreamOutDraw(uint32_t vertex_count,
 }
 
 void RtAccel::SetLastDrawTextures(uint32_t albedo, uint32_t specular_map, uint32_t normal_map,
-                                  bool layered) {
+                                  uint32_t lightmap, bool layered) {
   if (draws_.empty()) return;
   draws_.back().albedo = albedo;
   draws_.back().specular_map = specular_map;
   draws_.back().normal_map = normal_map;
+  draws_.back().lightmap = lightmap;
   draws_.back().layered = layered;
 }
 
@@ -246,7 +247,8 @@ bool RtAccel::BuildFrame(const float clip_from_view[16], DeferredCommandList& co
       entry[RT_ENTRY_SHADER_HASH / 4] = uint32_t(draws_[i].shader_hash);
       entry[RT_ENTRY_SHADER_HASH / 4 + 1] = uint32_t(draws_[i].shader_hash >> 32);
       entry[RT_ENTRY_NORMAL_MAP / 4] = draws_[i].normal_map;
-      entry[13] = entry[14] = entry[15] = 0;
+      entry[RT_ENTRY_LIGHTMAP / 4] = draws_[i].lightmap;
+      entry[14] = entry[15] = 0;
     }
     job->offsets->Unmap(0, nullptr);
   }

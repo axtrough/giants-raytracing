@@ -1376,6 +1376,10 @@ bool PipelineCache::GetCurrentStateDescription(
                                      rt_stream_out_uv_index_ >= 0 && rt_stream_out_uv_index_ < 16;
   description_out.rt_stream_out_uv_index =
       description_out.rt_stream_out_uv ? uint32_t(rt_stream_out_uv_index_) : 0;
+  description_out.rt_stream_out_uv2 = description_out.rt_stream_out &&
+                                      rt_stream_out_uv2_index_ >= 0 && rt_stream_out_uv2_index_ < 16;
+  description_out.rt_stream_out_uv2_index =
+      description_out.rt_stream_out_uv2 ? uint32_t(rt_stream_out_uv2_index_) : 0;
   GeometryShaderKey geometry_shader_key;
   runtime_description_out.geometry_shader =
       GetGeometryShaderKey(
@@ -2933,8 +2937,9 @@ ID3D12PipelineState* PipelineCache::CreateD3D12Pipeline(
   state_desc.RasterizerState.DepthClipEnable = description.depth_clip ? TRUE : FALSE;
   // Position, then the normal's TEXCOORD or a gap, then the texture coordinate's or a gap (a null
   // semantic name skips components). RT_VERTEX_STRIDE bytes in all.
-  D3D12_SO_DECLARATION_ENTRY rt_stream_out_entries[3] = {{0, "SV_Position", 0, 0, 3, 0},
+  D3D12_SO_DECLARATION_ENTRY rt_stream_out_entries[4] = {{0, "SV_Position", 0, 0, 3, 0},
                                                          {0, nullptr, 0, 0, 3, 0},
+                                                         {0, nullptr, 0, 0, 2, 0},
                                                          {0, nullptr, 0, 0, 2, 0}};
   if (description.rt_stream_out_normal) {
     rt_stream_out_entries[1].SemanticName = "TEXCOORD";
@@ -2944,10 +2949,14 @@ ID3D12PipelineState* PipelineCache::CreateD3D12Pipeline(
     rt_stream_out_entries[2].SemanticName = "TEXCOORD";
     rt_stream_out_entries[2].SemanticIndex = description.rt_stream_out_uv_index;
   }
+  if (description.rt_stream_out_uv2) {
+    rt_stream_out_entries[3].SemanticName = "TEXCOORD";
+    rt_stream_out_entries[3].SemanticIndex = description.rt_stream_out_uv2_index;
+  }
   static const UINT kRtStreamOutStride = RT_VERTEX_STRIDE;
   if (description.rt_stream_out) {
     state_desc.StreamOutput.pSODeclaration = rt_stream_out_entries;
-    state_desc.StreamOutput.NumEntries = 3;
+    state_desc.StreamOutput.NumEntries = 4;
     state_desc.StreamOutput.pBufferStrides = &kRtStreamOutStride;
     state_desc.StreamOutput.NumStrides = 1;
     state_desc.StreamOutput.RasterizedStream = 0;

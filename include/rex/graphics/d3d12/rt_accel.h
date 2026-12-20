@@ -28,7 +28,7 @@ class RtAccel {
   static_assert(kStreamOutBytes <= (uint64_t(1) << 27));
   // A stream output vertex: host clip xyz, the view-space normal xyz, the albedo's texture
   // coordinate xy (each a gap without one): RT_VERTEX_STRIDE in rt_layout.hlsli.
-  static constexpr uint32_t kVertexStride = 32;
+  static constexpr uint32_t kVertexStride = 40;
 
   // False when the device has no DXR tier 1.0.
   bool Initialize(ID3D12Device* device, D3D12_RAYTRACING_TIER tier);
@@ -48,6 +48,7 @@ class RtAccel {
   // indices of its albedo, specular map and normal map, RT_NO_TEXTURE for none; layered: its
   // shader blends terrain or water layers (bit 28).
   void SetLastDrawTextures(uint32_t albedo, uint32_t specular_map, uint32_t normal_map,
+                           uint32_t lightmap,
                            bool layered);
   // The last added draw's pixel shader hash, for rt_probe.
   void SetLastDrawShader(uint64_t hash) {
@@ -98,6 +99,7 @@ class RtAccel {
     uint32_t albedo;        // bindless SRV index, RT_NO_TEXTURE none
     uint32_t specular_map;
     uint32_t normal_map;
+    uint32_t lightmap;
     uint64_t shader_hash;
     bool layered;
   };

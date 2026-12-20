@@ -68,6 +68,10 @@ REXCVAR_DEFINE_STRING(rt_pbr_sky, "0.24 0.26 0.32", "GPU/D3D12",
                       "\"R G B\": rt_pbr's sky (ambient) colour, occluded by the traced ambient "
                       "occlusion")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_DOUBLE(rt_pbr_lightmap, 1.0, "GPU/D3D12",
+                      "rt_pbr: the baked lightmaps (fences, stairs, ground) shade and tint the sky "
+                      "light, times this; 0 leaves those surfaces lit by the sun only")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_DOUBLE(rt_specular_strength, 1.0, "GPU/D3D12",
                       "Sun highlights (GGX, Fresnel) on surfaces the game gave a specular term, "
                       "shadowed by the traced sun ray; 0 none")
@@ -181,7 +185,7 @@ bool RtShadowPass::Initialize(const ui::d3d12::D3D12Provider& provider) {
 
   D3D12_ROOT_PARAMETER composite_parameters[2] = {};
   composite_parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-  composite_parameters[0].Constants.Num32BitValues = 16;
+  composite_parameters[0].Constants.Num32BitValues = 17;
   composite_parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
   composite_parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
   composite_parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;

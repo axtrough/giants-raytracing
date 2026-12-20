@@ -105,6 +105,9 @@ struct Material {
   float3 tangent_normal;
   float3 tangent;
   float3 bitangent;
+  // The baked lightmap's colour here (the game's static light: sky, bounce, artists' tint).
+  bool has_lightmap;
+  float3 lightmap;
 };
 
 // The shading normal with the normal map's detail on it (n: the surface's smooth or flat normal).
@@ -130,9 +133,24 @@ Material HitMaterial(uint geometry_index, uint base, float2 barycentrics, float3
   m.tangent_normal = float3(0.0, 0.0, 1.0);
   m.tangent = 0.0;
   m.bitangent = 0.0;
+  m.has_lightmap = false;
+  m.lightmap = 0.0;
   uint entry = geometry_index * RT_GEOMETRY_ENTRY_BYTES;
   uint2 maps = geometry_offsets.Load2(entry + RT_ENTRY_ALBEDO);
   uint normal_map = geometry_offsets.Load(entry + RT_ENTRY_NORMAL_MAP);
+  uint lightmap = geometry_offsets.Load(entry + RT_ENTRY_LIGHTMAP);
+  if (lightmap != RT_NO_TEXTURE) {
+    // Lightmaps are small and smooth: their top level, bilinear.
+    float2 lm = asfloat(positions.Load2(base + RT_VERTEX_UV2)) *
+                    (1.0 - barycentrics.x - barycentrics.y) +
+                asfloat(positions.Load2(base + RT_VERTEX_STRIDE + RT_VERTEX_UV2)) * barycentrics.x +
+                asfloat(positions.Load2(base + 2 * RT_VERTEX_STRIDE + RT_VERTEX_UV2)) *
+                    barycentrics.y;
+    m.lightmap = textures[NonUniformResourceIndex(lightmap)]
+                     .SampleLevel(linear_sampler, float3(lm, 0.0), 0.0)
+                     .rgb;
+    m.has_lightmap = true;
+  }
   if (maps.x == RT_NO_TEXTURE && maps.y == RT_NO_TEXTURE && normal_map == RT_NO_TEXTURE) return m;
   float2 uv0 = asfloat(positions.Load2(base + RT_VERTEX_UV));
   float2 uv1 = asfloat(positions.Load2(base + RT_VERTEX_STRIDE + RT_VERTEX_UV));
@@ -337,6 +355,7 @@ void main(uint3 id : SV_DispatchThreadID) {
   uint3 light_colors = 0;  // relit: the draw's sun and ambient colours as half floats
   float3 emitted = 0.0;    // the pixel's own glow (a multiple of its albedo)
   uint4 gbuffer = 0;       // the draw's own material here (RT_MASK_GBUFFER)
+  uint lightmap_flags = 0; // bit 1 and the packed lightmap colour << 8 (the flag word at +28)
   uint pixel_flags = ((geometry >> 27) & 1) << 1;
   if ((geometry >> 29) & 1) {
     lit = 1.0;
@@ -403,6 +422,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     // Alpha in the albedo's top byte: 0 without a texture or on terrain and water blends (bit 28:
     // the first layer alone is the wrong colour), where the PBR composite lights the game's colour.
     bool own_albedo = material.has_albedo && ((geometry >> 28) & 1) == 0;
+    lightmap_flags = material.has_lightmap ? (PackColor(material.lightmap) << 8) | 2u : 0u;
     gbuffer = uint4(PackColor(material.albedo) |
                         (uint(own_albedo ? saturate(material.alpha) * 255.0 + 0.5 : 0.0) << 24),
                     PackColor(shading_normal * 0.5 + 0.5),
@@ -624,11 +644,11 @@ void main(uint3 id : SV_DispatchThreadID) {
   if (geometry != 0u && !((geometry >> 29) & 1)) {
     // An earlier composite this frame lit it: its values stay (for the debug views), flagged
     // (the last word) so this composite leaves the pixel alone.
-    mask.Store(address + 28, 1u);
+    mask.Store(address + 28, mask.Load(address + 28) | 1u);  // keeps the lightmap bits
     return;
   }
   mask.Store4(address, uint4(asuint(lit), asuint(ambient), asuint(depth), PackColor(bounce)));
-  mask.Store4(address + 16, uint4(light_colors, 0));
+  mask.Store4(address + 16, uint4(light_colors, lightmap_flags));
   // The pixel's own albedo (relit: drawn with its lights removed), for the composite to turn the
   // reflection into a multiplier of it.
   float3 albedo = scene_color.Load(int2(id.xy) + color_offset, 0).rgb;

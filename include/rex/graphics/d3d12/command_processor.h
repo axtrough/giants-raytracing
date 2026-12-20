@@ -850,6 +850,7 @@ class D3D12CommandProcessor : public CommandProcessor {
                            int32_t* normal_interpolator_out = nullptr) const;
   static int32_t RtNormalInterpolator(const D3D12Shader& pixel_shader, int32_t sun);
   bool RtSamplesSceneCopy(const D3D12Shader& pixel_shader) const;
+  static bool RtSamplesLightmap(const D3D12Shader& pixel_shader);
   void RtNoteSceneCopy(uint32_t address, uint32_t length);
   // This draw's pixel constants get the lights removed (light 0's direction register), or -1.
   int32_t rt_relight_sun_register_ = -1;

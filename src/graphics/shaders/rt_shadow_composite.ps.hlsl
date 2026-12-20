@@ -20,6 +20,7 @@ cbuffer Constants : register(b0) {
   uint pbr;           // rt_pbr: drawn without blending, the whole lit colour from the G-buffer
   float pbr_sun_r, pbr_sun_g, pbr_sun_b;  // scalars: packed as the C++ struct (no float3 padding)
   float pbr_sky_r, pbr_sky_g, pbr_sky_b;
+  float lightmap_scale;  // rt_pbr_lightmap: how much the baked lightmap's light scales the sky
 };
 
 float3 UnpackColor(uint c) {
@@ -33,7 +34,7 @@ float3 Load(int2 p) {
 
 bool Earlier(int2 p) {
   p = clamp(p, int2(0, 0), int2(mask_width - 1, mask_height - 1));
-  return mask.Load((p.y * mask_width + p.x) * RT_MASK_STRIDE + 28) != 0;
+  return (mask.Load((p.y * mask_width + p.x) * RT_MASK_STRIDE + 28) & 1) != 0;
 }
 
 float3 LoadBounce(int2 p) {
@@ -162,7 +163,11 @@ float4 main(float4 position : SV_Position) : SV_Target {
     float3 albedo = UnpackColor(g.x);
     float3 pbr_sun = float3(pbr_sun_r, pbr_sun_g, pbr_sun_b);
     float3 pbr_sky = float3(pbr_sky_r, pbr_sky_g, pbr_sky_b);
-    float3 light = 2.0 * (pbr_sun * direct + pbr_sky * (1.0 - ao_strength * (1.0 - ambient))) +
+    // Lightmapped surfaces: the baked lightmap (near white, darker in corners, tinted) shades and
+    // tints their sky light, as the artists baked it.
+    uint flags = mask.Load(base + 28);
+    float3 sky = (flags & 2u) ? pbr_sky * UnpackColor(flags >> 8) * lightmap_scale : pbr_sky;
+    float3 light = 2.0 * (pbr_sun * direct + sky * (1.0 - ao_strength * (1.0 - ambient))) +
                    gi_strength * bounce + UnpackColor(extra.z) * 2.0;
     float reflect_weight = float(extra.x >> 24) / 255.0;
     return float4(albedo * light * (1.0 - reflect_weight) + UnpackColor(extra.x), 1.0);

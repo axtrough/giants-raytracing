@@ -88,10 +88,13 @@ class PipelineCache {
   // normal_index: the packed TEXCOORD index of the view-space normal to stream after the
   // position, or -1 for none. uv_index: the packed TEXCOORD index whose xy goes after it (the
   // albedo's texture coordinate), or -1 for none.
-  void SetNextRtStreamOut(bool requested, int32_t normal_index = -1, int32_t uv_index = -1) {
+  // uv2_index: the packed TEXCOORD index whose xy goes last (the lightmap's coordinate), or -1.
+  void SetNextRtStreamOut(bool requested, int32_t normal_index = -1, int32_t uv_index = -1,
+                          int32_t uv2_index = -1) {
     rt_stream_out_requested_ = requested;
     rt_stream_out_normal_index_ = normal_index;
     rt_stream_out_uv_index_ = uv_index;
+    rt_stream_out_uv2_index_ = uv2_index;
   }
   bool rt_stream_out_applied() const { return rt_stream_out_applied_; }
 
@@ -239,11 +242,12 @@ class PipelineCache {
     // slot 0, a triangle list (RtAccel builds its structure from them), RT_VERTEX_STRIDE bytes a
     // vertex: then the xyz of TEXCOORD[rt_stream_out_normal_index] if rt_stream_out_normal (the
     // view-space normal), else a gap, then the xy of TEXCOORD[rt_stream_out_uv_index] if
-    // rt_stream_out_uv, else a gap.
+    // rt_stream_out_uv, else a gap, then the xy of TEXCOORD[rt_stream_out_uv2_index] if
+    // rt_stream_out_uv2 (the lightmap's), else a gap.
     uint32_t rt_stream_out : 1;                       // 29
     uint32_t rt_stream_out_normal : 1;                // 30
     uint32_t rt_stream_out_uv : 1;                    // 31
-    uint32_t rt_unused : 1;                           // 32 (always 0)
+    uint32_t rt_stream_out_uv2 : 1;                   // 32
 
     uint32_t stencil_write_mask : 8;                   // 8
     xenos::StencilOp stencil_front_fail_op : 3;        // 11
@@ -261,8 +265,9 @@ class PipelineCache {
     // coordinate (rt_stream_out_uv); 0 otherwise.
     uint32_t rt_stream_out_normal_index;
     uint32_t rt_stream_out_uv_index;
+    uint32_t rt_stream_out_uv2_index;
 
-    static constexpr uint32_t kVersion = 0x20261221;
+    static constexpr uint32_t kVersion = 0x20261222;
   });
 
   REXPACKEDSTRUCT(PipelineStoredDescription, {
@@ -469,6 +474,7 @@ class PipelineCache {
   bool rt_stream_out_applied_ = false;
   int32_t rt_stream_out_normal_index_ = -1;
   int32_t rt_stream_out_uv_index_ = -1;
+  int32_t rt_stream_out_uv2_index_ = -1;
 };
 
 }  // namespace rex::graphics::d3d12

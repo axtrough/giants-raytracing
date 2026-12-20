@@ -52,6 +52,7 @@ REXCVAR_DECLARE(std::string, rt_probe);
 REXCVAR_DECLARE(bool, rt_pbr);
 REXCVAR_DECLARE(std::string, rt_pbr_sun);
 REXCVAR_DECLARE(std::string, rt_pbr_sky);
+REXCVAR_DECLARE(double, rt_pbr_lightmap);
 // Defined in d3d12/pipeline_cache.cpp.
 REXCVAR_DECLARE(bool, d3d12_await_pipelines_at_submission_end);
 
@@ -2726,6 +2727,7 @@ void D3D12CommandProcessor::RtCompositeShadows() {
     uint32_t pbr;
     float pbr_sun[3];
     float pbr_sky[3];
+    float lightmap_scale;
   } constants = {{viewport.TopLeftX, viewport.TopLeftY},
                  {viewport.Width, viewport.Height},
                  rt_shadow_pass_->mask_width(),
@@ -2735,7 +2737,8 @@ void D3D12CommandProcessor::RtCompositeShadows() {
                  std::clamp(float(REXCVAR_GET(rt_gi_strength)), 0.0f, 4.0f),
                  pbr,
                  {0.5f, 0.5f, 0.5f},
-                 {0.3f, 0.3f, 0.3f}};
+                 {0.3f, 0.3f, 0.3f},
+                 std::clamp(float(REXCVAR_GET(rt_pbr_lightmap)), 0.0f, 8.0f)};
   std::sscanf(REXCVAR_GET(rt_pbr_sun).c_str(), "%f %f %f", &constants.pbr_sun[0],
               &constants.pbr_sun[1], &constants.pbr_sun[2]);
   std::sscanf(REXCVAR_GET(rt_pbr_sky).c_str(), "%f %f %f", &constants.pbr_sky[0],
@@ -2781,6 +2784,19 @@ bool D3D12CommandProcessor::RtSamplesSceneCopy(const D3D12Shader& pixel_shader) 
     }
   }
   return false;
+}
+
+bool D3D12CommandProcessor::RtSamplesLightmap(const D3D12Shader& pixel_shader) {
+  // Giants' baked lightmaps: an RGB fetch from fetch constant 2 at interpolator 1's xy
+  // ("tfetch2D r3.xyz_, r1.xy, tf2"); its single-channel fetches at r0.xy are masks.
+  // shortcut: parses the disassembly text; upgrade to walking the ucode if its format changes.
+  static std::unordered_map<uint64_t, bool> cache;
+  const uint64_t key = pixel_shader.ucode_data_hash();
+  auto found = cache.find(key);
+  if (found != cache.end()) return found->second;
+  static const std::regex fetch(R"(tfetch2D r\d+\.[xyzw_]*[xyzw][xyzw_]*[xyzw][xyzw_]*, r1\.xy, tf2\b)");
+  return cache.emplace(key, std::regex_search(pixel_shader.ucode_disassembly(), fetch))
+      .first->second;
 }
 
 int32_t D3D12CommandProcessor::RtNormalInterpolator(const D3D12Shader& pixel_shader,
@@ -3150,7 +3166,12 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   // Giants' shaders sample their albedo (fetch constant 0) at interpolator 0's xy: streamed too,
   // for the trace to read the draw's materials (packed: interpolator 0 is TEXCOORD0 if used).
   const int32_t rt_uv_index = (interpolator_mask & 1) ? 0 : -1;
-  pipeline_cache_->SetNextRtStreamOut(rt_stream_out_vertices != 0, rt_normal_index, rt_uv_index);
+  // Their baked lightmaps (fetch constant 2) at interpolator 1's xy.
+  const bool rt_lightmapped = pixel_shader && RtSamplesLightmap(*pixel_shader);
+  const int32_t rt_uv2_index =
+      rt_lightmapped && (interpolator_mask & 2) ? int32_t(interpolator_mask & 1) : -1;
+  pipeline_cache_->SetNextRtStreamOut(rt_stream_out_vertices != 0, rt_normal_index, rt_uv_index,
+                                      rt_uv2_index);
   void* pipeline_handle;
   ID3D12RootSignature* root_signature;
   if (!pipeline_cache_->ConfigurePipeline(
@@ -3287,7 +3308,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
     // The streamed draw's materials, by Giants' slots: albedo in fetch constant 0, specular map in
     // 6, normal map in 4 (every lit shader of the game), all 2D at interpolator 0. Bindless
     // indices stay valid for the frame's trace.
-    uint32_t rt_textures[3] = {RT_NO_TEXTURE, RT_NO_TEXTURE, RT_NO_TEXTURE};
+    uint32_t rt_textures[4] = {RT_NO_TEXTURE, RT_NO_TEXTURE, RT_NO_TEXTURE, RT_NO_TEXTURE};
     // Terrain and water blend layers in fetch constants 1, 8 and 10 (Giants' blend family).
     bool rt_layered = false;
     for (const D3D12Shader::TextureBinding& binding : pixel_shader->GetTextureBindingsAfterTranslation()) {
@@ -3296,6 +3317,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
       const int slot = binding.fetch_constant == 0   ? 0
                        : binding.fetch_constant == 6 ? 1
                        : binding.fetch_constant == 4 ? 2
+                       : binding.fetch_constant == 2 && rt_uv2_index >= 0 ? 3
                                                      : -1;
       if (slot < 0 || binding.dimension != xenos::FetchOpDimension::k2D || binding.is_signed) {
         continue;
@@ -3306,7 +3328,8 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
         rt_textures[slot] = index;
       }
     }
-    rt_accel_->SetLastDrawTextures(rt_textures[0], rt_textures[1], rt_textures[2], rt_layered);
+    rt_accel_->SetLastDrawTextures(rt_textures[0], rt_textures[1], rt_textures[2],
+                                   rt_textures[3], rt_layered);
     if (REXCVAR_GET(rt_log_frames)) {
       // Which of the draw's texture bindings the trace takes (finding materials missed).
       static std::vector<uint64_t> logged;
