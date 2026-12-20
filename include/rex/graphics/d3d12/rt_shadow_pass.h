@@ -87,6 +87,7 @@ class RtShadowPass {
     uint32_t probe;
     float specular_strength;
     float pbr_sun[3];  // rt_pbr: the sun's colour for every surface (half of its light, as the game)
+    float parallax;    // rt_parallax: relief depth in texels; 0 none
   };
   // D3D12 allows 64 root signature DWORDs: these constants, 4 root views (2 each), 2 tables.
   static_assert(sizeof(Constants) / 4 + 4 * 2 + 2 <= 64, "rt_shadow root signature too big");

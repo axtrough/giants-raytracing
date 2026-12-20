@@ -72,6 +72,10 @@ REXCVAR_DEFINE_DOUBLE(rt_pbr_lightmap, 1.0, "GPU/D3D12",
                       "rt_pbr: the baked lightmaps (fences, stairs, ground) shade and tint the sky "
                       "light, times this; 0 leaves those surfaces lit by the sun only")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_DOUBLE(rt_parallax, 6.0, "GPU/D3D12",
+                      "rt_pbr: relief (parallax occlusion) on the lightmapped world (ground, stairs, "
+                      "fences), the texture's brightness as height; depth in texels, 0 none")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_DOUBLE(rt_specular_strength, 1.0, "GPU/D3D12",
                       "Sun highlights (GGX, Fresnel) on surfaces the game gave a specular term, "
                       "shadowed by the traced sun ray; 0 none")
@@ -381,6 +385,7 @@ void RtShadowPass::Dispatch(DeferredCommandList& commands, D3D12_GPU_VIRTUAL_ADD
   c.reflection_strength = float(std::clamp(REXCVAR_GET(rt_reflection_strength), 0.0, 10.0));
   c.emissive_strength = float(std::clamp(REXCVAR_GET(rt_emissive_strength), 0.0, 100.0));
   c.specular_strength = float(std::clamp(REXCVAR_GET(rt_specular_strength), 0.0, 10.0));
+  c.parallax = REXCVAR_GET(rt_pbr) ? float(std::clamp(REXCVAR_GET(rt_parallax), 0.0, 32.0)) : 0.0f;
   c.sun_radius = std::tan(float(std::clamp(REXCVAR_GET(rt_shadow_softness), 0.0, 20.0)) *
                           3.14159265f / 180.0f);
   c.width = width;

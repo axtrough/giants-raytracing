@@ -38,6 +38,7 @@ cbuffer Constants : register(b0) {
   uint probe;         // rt_probe pixel, x | y << 13 | pass << 26; 0xFFFFFFFF none
   float specular_strength;
   float pbr_sun_r, pbr_sun_g, pbr_sun_b;  // rt_pbr's sun colour  // sun highlights; 0 none
+  float parallax;  // relief depth in texels (rt_parallax, only with rt_pbr); 0 none
 };
 
 // The game's own lit frame so far: bounce light takes its colour where a bounce ray lands on
@@ -121,8 +122,19 @@ float3 MappedNormal(Material m, float3 n) {
   return dot(mapped, mapped) > 1e-8 ? normalize(mapped) : n;
 }
 
+// Brightness as height for parallax: 0.5 at the texture's average (its last mip), contrast
+// doubled, so dark gaps sink and bright stones stand out.
+// shortcut: Giants ships no height maps, so painted detail (dark stripes, shading) sinks too;
+// upgrade with authored height maps if a texture pack adds them.
+float ReliefHeight(Texture2DArray<float4> map, float2 uv, float lod, float mean) {
+  float l = dot(map.SampleLevel(linear_sampler, float3(uv, 0.0), lod).rgb,
+                float3(0.299, 0.587, 0.114));
+  return saturate(0.5 + (l - mean) * 2.0);
+}
+
+// view: the ray's direction (unit); relief: parallax depth in texels, 0 none.
 Material HitMaterial(uint geometry_index, uint base, float2 barycentrics, float3 v0, float3 v1,
-                     float3 v2, float footprint) {
+                     float3 v2, float footprint, float3 view, float relief) {
   Material m;
   m.albedo = 0.0;
   m.alpha = 1.0;
@@ -162,6 +174,65 @@ Material HitMaterial(uint geometry_index, uint base, float2 barycentrics, float3
   float uv_area = abs(duv1.x * duv2.y - duv1.y * duv2.x);
   float world_area = max(length(cross(v1 - v0, v2 - v0)), 1e-12);
   float uv_per_world = sqrt(uv_area / world_area);
+  float det = duv1.x * duv2.y - duv1.y * duv2.x;
+  float3 e1 = v1 - v0, e2 = v2 - v0;
+  // The surface's directions of increasing u and v (world units per texture repeat).
+  float3 dp_du = 0.0, dp_dv = 0.0;
+  if (abs(det) > 1e-12) {
+    float inv = 1.0 / det;
+    dp_du = (e1 * duv2.y - e2 * duv1.y) * inv;
+    dp_dv = (e2 * duv1.x - e1 * duv2.x) * inv;
+  }
+  // Parallax occlusion: march the ray down into the albedo's brightness relief, then read every
+  // map where it lands.
+  // Only lightmapped draws: the static world, whose textures tile. Characters and props use
+  // texture atlases, where the march would slide into the neighbouring island.
+  if (relief > 0.0 && lightmap != RT_NO_TEXTURE && maps.x != RT_NO_TEXTURE && abs(det) > 1e-12) {
+    Texture2DArray<float4> map = textures[NonUniformResourceIndex(maps.x)];
+    uint tw, th, layers, levels;
+    map.GetDimensions(0, tw, th, layers, levels);
+    float lod = max(log2(max(uv_per_world * footprint * float(max(tw, th)), 1e-6)), 0.0);
+    // Fades out by mip 4: further away the relief is under a pixel, and would only shimmer.
+    float fade = saturate(1.0 - lod * 0.25);
+    float3 n = normalize(cross(e1, e2));
+    float cos_view = dot(view, n);
+    if (cos_view > 0.0) {
+      n = -n;
+      cos_view = -cos_view;
+    }
+    if (fade > 0.0) {
+      // Along the surface per unit of depth, clamped at grazing angles; into texture units through
+      // the dual basis of dp_du and dp_dv (both triple products are the same, non-zero).
+      float3 slide = (view - n * cos_view) / max(-cos_view, 0.25);
+      float3 c1 = cross(dp_dv, n);
+      float3 c2 = cross(n, dp_du);
+      float2 slide_uv = float2(dot(slide, c1) / dot(dp_du, c1), dot(slide, c2) / dot(dp_dv, c2));
+      // relief is in texels: features are painted at a similar texel size in every texture,
+      // whatever area it covers.
+      float2 total = slide_uv * (relief * fade / (uv_per_world * float(max(tw, th))));
+      float mean = dot(map.SampleLevel(linear_sampler, float3(uv, 0.0), float(levels - 1)).rgb,
+                       float3(0.299, 0.587, 0.114));
+      uint steps = uint(lerp(12.0, 32.0, saturate(1.0 + cos_view)));
+      float layer = 1.0 / float(steps);
+      float depth = 0.0;
+      float2 at = uv;
+      float gap = 1.0 - ReliefHeight(map, at, lod, mean);  // > 0: the ray is above the relief
+      float2 previous = at;
+      float previous_gap = gap;
+      [loop] for (uint i = 0; i < steps && gap > 0.0; ++i) {
+        previous = at;
+        previous_gap = gap;
+        depth += layer;
+        at += total * layer;
+        gap = (1.0 - ReliefHeight(map, at, lod, mean)) - depth;
+      }
+      // Where the ray crossed the relief, between the last two steps.
+      if (gap <= 0.0 && previous_gap > 0.0) {
+        at = lerp(previous, at, previous_gap / (previous_gap - gap));
+      }
+      uv = at;
+    }
+  }
   if (maps.x != RT_NO_TEXTURE) {
     Texture2DArray<float4> map = textures[NonUniformResourceIndex(maps.x)];
     uint tw, th, layers, levels;
@@ -180,7 +251,6 @@ Material HitMaterial(uint geometry_index, uint base, float2 barycentrics, float3
     m.specular = map.SampleLevel(linear_sampler, float3(uv, 0.0), max(lod, 0.0)).rgb;
     m.has_specular = true;
   }
-  float det = duv1.x * duv2.y - duv1.y * duv2.x;
   if (normal_map != RT_NO_TEXTURE && abs(det) > 1e-12) {
     Texture2DArray<float4> map = textures[NonUniformResourceIndex(normal_map)];
     uint tw, th, layers, levels;
@@ -190,10 +260,8 @@ Material HitMaterial(uint geometry_index, uint base, float2 barycentrics, float3
     float4 texel = map.SampleLevel(linear_sampler, float3(uv, 0.0), max(lod, 0.0));
     float2 xy = float2(texel.a, texel.g) * 2.0 - 1.0;
     m.tangent_normal = float3(xy, sqrt(saturate(1.0 - dot(xy, xy))));
-    float3 e1 = v1 - v0, e2 = v2 - v0;
-    float inv = 1.0 / det;
-    m.tangent = (e1 * duv2.y - e2 * duv1.y) * inv;
-    m.bitangent = (e2 * duv1.x - e1 * duv2.x) * inv;
+    m.tangent = dp_du;
+    m.bitangent = dp_dv;
     m.has_normal_map = true;
   }
   return m;
@@ -255,7 +323,8 @@ float3 HitRadiance(float3 p, float3 ray_direction, uint geometry_index, uint pri
   float3 v0 = mul(to_view, float4(asfloat(positions.Load3(base)), 1.0));
   float3 v1 = mul(to_view, float4(asfloat(positions.Load3(base + RT_VERTEX_STRIDE)), 1.0));
   float3 v2 = mul(to_view, float4(asfloat(positions.Load3(base + 2 * RT_VERTEX_STRIDE)), 1.0));
-  Material material = HitMaterial(geometry_index, base, barycentrics, v0, v1, v2, footprint);
+  Material material =
+      HitMaterial(geometry_index, base, barycentrics, v0, v1, v2, footprint, ray_direction, 0.0);
   // Glowing parts give light of their own, whatever lights them (not see-through cards).
   float glow = material.has_albedo && (flags >> 31) == 0 && ((flags >> 28) & 1) == 0
                    ? Glow(material.albedo) * emissive_strength * 2.0
@@ -378,8 +447,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 hit_point = origin + direction * t_hit;
     float2 hit_barycentrics = hit_query.CommittedTriangleBarycentrics();
     // The draw's albedo and specular map here.
+    // Relief only on opaque world surfaces: not on cut-out cards (their edges), relit characters
+    // nor terrain and water blends (bit 28).
+    float relief = !see_through && !relit && ((geometry >> 28) & 1) == 0 ? parallax : 0.0;
     Material material = HitMaterial(hit_query.CommittedGeometryIndex(), base, hit_barycentrics,
-                                    v0, v1, v2, PixelFootprint(t_hit));
+                                    v0, v1, v2, PixelFootprint(t_hit), direction, relief);
     // Glowing parts stay bright in shadow, and light their surroundings through bounce light.
     // Not on terrain and water blends (bit 28: bright blue water, sunlit moss) nor see-through
     // cards (leaves).
