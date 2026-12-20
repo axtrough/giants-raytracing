@@ -35,7 +35,12 @@ class RtShadowPass {
                 const float* light_toward, const float clip_to_view[16],
                 uint32_t scene_width, uint32_t scene_height,
                 // RtAccel's stream_out_address() and geometry_offsets_address().
-                D3D12_GPU_VIRTUAL_ADDRESS positions, D3D12_GPU_VIRTUAL_ADDRESS geometry_offsets);
+                D3D12_GPU_VIRTUAL_ADDRESS positions, D3D12_GPU_VIRTUAL_ADDRESS geometry_offsets,
+                // For bounce light: `clip_from_view`, the inverse of clip_to_view; a
+                // shader-visible table with a Texture2DMS SRV of the scene's colour (null SRV and
+                // gi off if none) and where the scene viewport starts in it.
+                const float clip_from_view[16], D3D12_GPU_DESCRIPTOR_HANDLE scene_color,
+                bool scene_color_valid, int32_t color_offset_x, int32_t color_offset_y);
 
   // The latest mask, valid from the frame it was recorded in; null before the first dispatch.
   ID3D12Resource* mask() const { return mask_.Get(); }
@@ -66,11 +71,17 @@ class RtShadowPass {
     float ao_radius;
     uint32_t ao_rays;
     float sun_radius;
+    float padding[2];  // HLSL starts the matrix on a 16-byte register
+    float clip_from_view[16];
+    uint32_t gi_rays;
+    float gi_distance;
+    int32_t color_offset[2];  // the scene viewport's origin in the colour render target
   };
   struct Job {
     RtShadowPass* pass;
     uint64_t submission;
     Constants constants;
+    D3D12_GPU_DESCRIPTOR_HANDLE scene_color;
     D3D12_GPU_VIRTUAL_ADDRESS positions, geometry_offsets;
     D3D12_GPU_VIRTUAL_ADDRESS tlas;
     Microsoft::WRL::ComPtr<ID3D12Resource> mask;

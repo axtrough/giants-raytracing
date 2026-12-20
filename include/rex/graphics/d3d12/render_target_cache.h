@@ -114,6 +114,11 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   static DXGI_FORMAT GetDepthSRVDepthDXGIFormat(xenos::DepthRenderTargetFormat format);
   static DXGI_FORMAT GetDepthSRVStencilDXGIFormat(xenos::DepthRenderTargetFormat format);
 
+  // Ray tracing: the host resource of the last update's colour render target `index` (host
+  // render target path), and its tracked state; null if none is bound.
+  ID3D12Resource* GetLastUpdateColorResource(uint32_t index,
+                                             D3D12_RESOURCE_STATES* state_out) const;
+
  protected:
   uint32_t GetMaxRenderTargetWidth() const override { return D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION; }
   uint32_t GetMaxRenderTargetHeight() const override {

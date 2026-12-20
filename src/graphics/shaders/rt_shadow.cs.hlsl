@@ -3,7 +3,8 @@
 // over the hemisphere around its normal. Mask, two floats a pixel: shadow (1 = lit, 0 = in shadow,
 // between = fading on faces edge-on to the light,
 // 0.5 = the primary ray hit nothing), ambient visibility (1 = open, 0 = fully occluded), view
-// depth of the hit (0 = none, for the composite's depth-aware blur) and one unused.
+// depth of the hit (0 = none, for the composite's depth-aware blur) and the bounce light colour
+// (8 bits per channel, packed).
 // Built with: dxc -T cs_6_5 -E main -Fh bytecode/d3d12_6_5/rt_shadow_cs.h -Vn rt_shadow_cs
 
 RaytracingAccelerationStructure scene : register(t0);
@@ -23,7 +24,21 @@ cbuffer Constants : register(b0) {
   float ao_radius;  // how far occluders count, view space units
   uint ao_rays;     // 0: no ambient occlusion
   float sun_radius;  // tangent of the sun disc's angular radius: soft shadow edges, 0 hard
+  float2 padding;
+  row_major float4x4 clip_from_view;  // the inverse of clip_to_view
+  uint gi_rays;       // 0: no bounce light
+  float gi_distance;
+  int2 color_offset;  // the scene viewport's origin in scene_color
 };
+
+// The game's own lit frame so far: bounce light takes its colour where a bounce ray lands on
+// screen (green off grass, warm off sunlit rock).
+Texture2DMS<float4> scene_color : register(t3);
+
+uint PackColor(float3 c) {
+  uint3 u = uint3(saturate(c) * 255.0 + 0.5);
+  return u.r | (u.g << 8) | (u.b << 16);
+}
 
 // Stable per-pixel noise (interleaved gradient noise): the composite's blur averages it out.
 float Noise(float2 p) {
@@ -57,6 +72,7 @@ void main(uint3 id : SV_DispatchThreadID) {
   float lit = 0.5;
   float ambient = 1.0;
   float depth = 0.0;
+  float3 bounce = 0.0;
   if (hit_query.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
     lit = 1.0;
     uint geometry = geometry_offsets.Load(hit_query.CommittedGeometryIndex() * 4);
@@ -104,6 +120,45 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     // Facing away from the light: the game's own lighting already darkens it, and its facets would
     // shadow each other here. Only surfaces facing the light are traced.
+    // Bounce light: cosine-weighted rays; a hit that projects onto the screen brings back the
+    // colour the game drew there.
+    // shortcut: an on-screen hit takes whatever is drawn at that pixel, even if something nearer
+    // covers it, and off-screen hits bring nothing; upgrade with a radiance cache.
+    if (gi_rays && !see_through) {
+      float3 tangent = normalize(abs(normal.y) < 0.99 ? cross(normal, float3(0.0, 1.0, 0.0))
+                                                       : cross(normal, float3(1.0, 0.0, 0.0)));
+      float3 bitangent = cross(normal, tangent);
+      float rotation = Noise(float2(id.xy) + 71.0) * 6.2831853;
+      float jitter = Noise(float2(id.yx) + 89.0);
+      for (uint i = 0; i < gi_rays; ++i) {
+        float u = (float(i) + jitter) / float(gi_rays);
+        float phi = rotation + float(i) * 2.3999632;
+        float r = sqrt(u);
+        RayDesc gi_ray;
+        gi_ray.Origin = surface;
+        gi_ray.Direction = normalize(tangent * (r * cos(phi)) + bitangent * (r * sin(phi)) +
+                                     normal * sqrt(1.0 - u));
+        gi_ray.TMin = 0.0;
+        gi_ray.TMax = gi_distance;
+        RayQuery<RAY_FLAG_CULL_NON_OPAQUE> gi_query;
+        gi_query.TraceRayInline(scene, 0, 0xFF, gi_ray);
+        while (gi_query.Proceed()) {
+        }
+        if (gi_query.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+          float3 p = gi_ray.Origin + gi_ray.Direction * gi_query.CommittedRayT();
+          float4 clip = mul(float4(p, 1.0), clip_from_view);
+          if (clip.w > 0.0) {
+            float2 ndc = clip.xy / clip.w;
+            int2 pixel = int2(float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) *
+                              float2(width, height));
+            if (all(pixel >= 0) && all(pixel < int2(width, height))) {
+              bounce += scene_color.Load(pixel + color_offset, 0).rgb;
+            }
+          }
+        }
+      }
+      bounce /= float(gi_rays);
+    }
     // Faces turning edge-on to the light fade out of shadow, so low-poly facets near the
     // terminator don't shadow each other in jagged triangles.
     float facing = saturate(dot(normal, light_direction) * 4.0);
@@ -131,5 +186,6 @@ void main(uint3 id : SV_DispatchThreadID) {
       }
     }
   }
-  mask.Store4((id.y * width + id.x) * 16, asuint(float4(lit, ambient, depth, 0.0)));
+  mask.Store4((id.y * width + id.x) * 16,
+              uint4(asuint(lit), asuint(ambient), asuint(depth), PackColor(bounce)));
 }

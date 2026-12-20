@@ -36,6 +36,12 @@ REXCVAR_DEFINE_DOUBLE(rt_shadow_softness, 2.0, "GPU/D3D12",
                       "Sun disc angular radius in degrees: how soft ray traced shadow edges get; "
                       "0 hard")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(rt_gi_rays, 2, "GPU/D3D12",
+                     "Ray traced bounce light (GI) rays per scene pixel; 0 turns it off")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_DOUBLE(rt_gi_distance, 20.0, "GPU/D3D12",
+                      "How far bounce light rays reach, in the game's view space units")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_DOUBLE(rt_shadow_bias, 0.02, "GPU/D3D12",
                       "How far the shadow ray starts back along the primary ray")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -63,7 +69,7 @@ bool RtShadowPass::Initialize(const ui::d3d12::D3D12Provider& provider) {
   ID3D12Device* device = provider.GetDevice();
   device_ = device;
 
-  D3D12_ROOT_PARAMETER parameters[5] = {};
+  D3D12_ROOT_PARAMETER parameters[6] = {};
   parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
   parameters[0].Constants.ShaderRegister = 0;
   parameters[0].Constants.Num32BitValues = sizeof(Constants) / 4;
@@ -75,8 +81,15 @@ bool RtShadowPass::Initialize(const ui::d3d12::D3D12Provider& provider) {
   parameters[3].Descriptor.ShaderRegister = 1;
   parameters[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;  // geometry offsets
   parameters[4].Descriptor.ShaderRegister = 2;
+  D3D12_DESCRIPTOR_RANGE color_range = {};  // the scene's colour, for bounce light
+  color_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+  color_range.NumDescriptors = 1;
+  color_range.BaseShaderRegister = 3;
+  parameters[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+  parameters[5].DescriptorTable.NumDescriptorRanges = 1;
+  parameters[5].DescriptorTable.pDescriptorRanges = &color_range;
   D3D12_ROOT_SIGNATURE_DESC root_desc = {};
-  root_desc.NumParameters = 5;
+  root_desc.NumParameters = 6;
   root_desc.pParameters = parameters;
   root_signature_.Attach(ui::d3d12::util::CreateRootSignature(provider, root_desc));
   if (!root_signature_) {
@@ -118,7 +131,7 @@ bool RtShadowPass::Initialize(const ui::d3d12::D3D12Provider& provider) {
 
   D3D12_ROOT_PARAMETER composite_parameters[2] = {};
   composite_parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-  composite_parameters[0].Constants.Num32BitValues = 8;
+  composite_parameters[0].Constants.Num32BitValues = 9;
   composite_parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
   composite_parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
   composite_parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
@@ -147,8 +160,9 @@ ID3D12PipelineState* RtShadowPass::GetCompositePipeline(DXGI_FORMAT color_format
   // dest = dest * shader colour, alpha kept.
   D3D12_RENDER_TARGET_BLEND_DESC& blend = desc.BlendState.RenderTarget[0];
   blend.BlendEnable = TRUE;
-  blend.SrcBlend = D3D12_BLEND_ZERO;
-  blend.DestBlend = D3D12_BLEND_SRC_COLOR;
+  // dest * src.rgb (bounce light) + dest * src.a (shadow and occlusion).
+  blend.SrcBlend = D3D12_BLEND_DEST_COLOR;
+  blend.DestBlend = D3D12_BLEND_SRC_ALPHA;
   blend.BlendOp = D3D12_BLEND_OP_ADD;
   blend.SrcBlendAlpha = D3D12_BLEND_ZERO;
   blend.DestBlendAlpha = D3D12_BLEND_ONE;
@@ -180,7 +194,10 @@ void RtShadowPass::Dispatch(DeferredCommandList& commands, D3D12_GPU_VIRTUAL_ADD
                             const float* light_toward, const float clip_to_view[16],
                             uint32_t scene_width, uint32_t scene_height,
                             D3D12_GPU_VIRTUAL_ADDRESS positions,
-                            D3D12_GPU_VIRTUAL_ADDRESS geometry_offsets) {
+                            D3D12_GPU_VIRTUAL_ADDRESS geometry_offsets,
+                            const float clip_from_view[16],
+                            D3D12_GPU_DESCRIPTOR_HANDLE scene_color, bool scene_color_valid,
+                            int32_t color_offset_x, int32_t color_offset_y) {
   while (!jobs_.empty() && jobs_.front()->submission <= completed_submission) {
     if (jobs_.front()->readback) {
       const Job& done = *jobs_.front();
@@ -223,6 +240,7 @@ void RtShadowPass::Dispatch(DeferredCommandList& commands, D3D12_GPU_VIRTUAL_ADD
   job->tlas = tlas;
   job->positions = positions;
   job->geometry_offsets = geometry_offsets;
+  job->scene_color = scene_color;
 
   if (!mask_ || mask_width_ != width || mask_height_ != height) {
     D3D12_HEAP_PROPERTIES heap = {};
@@ -258,6 +276,11 @@ void RtShadowPass::Dispatch(DeferredCommandList& commands, D3D12_GPU_VIRTUAL_ADD
 
   Constants& c = job->constants;
   std::copy(clip_to_view, clip_to_view + 16, c.clip_to_view);
+  std::copy(clip_from_view, clip_from_view + 16, c.clip_from_view);
+  c.gi_rays = scene_color_valid ? uint32_t(std::clamp(REXCVAR_GET(rt_gi_rays), 0, 64)) : 0;
+  c.gi_distance = float(REXCVAR_GET(rt_gi_distance));
+  c.color_offset[0] = color_offset_x;
+  c.color_offset[1] = color_offset_y;
   std::copy(light, light + 3, c.light_direction);
   c.bias = float(REXCVAR_GET(rt_shadow_bias));
   c.max_distance = float(REXCVAR_GET(rt_shadow_max_distance));
@@ -292,6 +315,7 @@ void RtShadowPass::Record(ID3D12GraphicsCommandList* command_list, void* context
   command_list->SetComputeRootUnorderedAccessView(2, job.mask->GetGPUVirtualAddress());
   command_list->SetComputeRootShaderResourceView(3, job.positions);
   command_list->SetComputeRootShaderResourceView(4, job.geometry_offsets);
+  command_list->SetComputeRootDescriptorTable(5, job.scene_color);
   command_list->Dispatch((job.constants.width + 7) / 8, (job.constants.height + 7) / 8, 1);
   D3D12_RESOURCE_BARRIER barrier = {};
   barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;

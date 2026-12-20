@@ -2415,6 +2415,23 @@ DXGI_FORMAT D3D12RenderTargetCache::GetColorResourceDXGIFormat(
   }
 }
 
+ID3D12Resource* D3D12RenderTargetCache::GetLastUpdateColorResource(
+    uint32_t index, D3D12_RESOURCE_STATES* state_out) const {
+  if (GetPath() != Path::kHostRenderTargets || index >= xenos::kMaxColorRenderTargets) {
+    return nullptr;
+  }
+  auto* render_target =
+      static_cast<D3D12RenderTarget*>(last_update_accumulated_render_targets()[1 + index]);
+  if (!render_target) {
+    return nullptr;
+  }
+  // The state as tracked: reading it with SetResourceState(x) and setting it back.
+  D3D12_RESOURCE_STATES state = render_target->SetResourceState(D3D12_RESOURCE_STATE_COMMON);
+  render_target->SetResourceState(state);
+  *state_out = state;
+  return render_target->resource();
+}
+
 DXGI_FORMAT D3D12RenderTargetCache::GetColorDrawDXGIFormat(
     xenos::ColorRenderTargetFormat format) const {
   switch (format) {

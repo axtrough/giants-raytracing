@@ -74,6 +74,10 @@ REXCVAR_DEFINE_DOUBLE(rt_ao_strength, 0.6, "GPU/D3D12",
                       "How much ray traced ambient occlusion darkens the scene: 0 off, 1 black")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_DOUBLE(rt_gi_strength, 0.5, "GPU/D3D12",
+                      "How much ray traced bounce light (GI) adds: 0 off")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_INT32(rt_shadow_view, 0, "GPU/D3D12",
                      "Draw the ray traced shadow mask over the picture: 0 off, 1 colour-coded "
                      "(yellow lit, blue shadow, magenta no surface), 2 darken the shadows")
@@ -2569,11 +2573,48 @@ void D3D12CommandProcessor::RtCompositeShadows() {
                           submission_completed_);
   }
   if (!traced) return;
+  // Bounce light reads the scene's colour so far: render target 0, multisampled, made readable
+  // for the trace and put back. A null SRV (and no bounce light) without one.
+  ui::d3d12::util::DescriptorCpuGpuHandlePair scene_color_view;
+  if (!RequestOneUseSingleViewDescriptors(1, &scene_color_view)) {
+    rt_accel_->FinishFrame(deferred_command_list_);
+    return;
+  }
+  D3D12_RESOURCE_STATES scene_color_state = D3D12_RESOURCE_STATE_COMMON;
+  ID3D12Resource* scene_color =
+      REXCVAR_GET(rt_gi_strength) > 0.0 && rt_previous_draw_.valid &&
+              (rt_previous_draw_.bound_render_targets & 0b10)
+          ? render_target_cache_->GetLastUpdateColorResource(0, &scene_color_state)
+          : nullptr;
+  if (scene_color && scene_color->GetDesc().SampleDesc.Count < 2) {
+    scene_color = nullptr;  // shortcut: the shader reads a Texture2DMS; Giants' scene is 2x MSAA
+  }
+  D3D12_SHADER_RESOURCE_VIEW_DESC scene_color_desc = {};
+  scene_color_desc.Format =
+      scene_color ? render_target_cache_->GetColorDrawDXGIFormat(
+                        xenos::ColorRenderTargetFormat(rt_previous_draw_.formats[1]))
+                  : DXGI_FORMAT_R8G8B8A8_UNORM;
+  scene_color_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+  scene_color_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  GetD3D12Provider().GetDevice()->CreateShaderResourceView(scene_color, &scene_color_desc,
+                                                           scene_color_view.first);
+  if (scene_color) {
+    PushTransitionBarrier(scene_color, scene_color_state,
+                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    SubmitBarriers();
+  }
   rt_shadow_pass_->Dispatch(deferred_command_list_, rt_accel_->tlas_address(),
                             submission_current_, submission_completed_,
                             rt_has_light_ ? rt_light_toward_ : nullptr, clip_to_view,
                             uint32_t(rt_scene_viewport_.Width), uint32_t(rt_scene_viewport_.Height),
-                            rt_accel_->stream_out_address(), rt_accel_->geometry_offsets_address());
+                            rt_accel_->stream_out_address(), rt_accel_->geometry_offsets_address(),
+                            rt_clip_from_view_, scene_color_view.second, scene_color != nullptr,
+                            int32_t(rt_scene_viewport_.TopLeftX),
+                            int32_t(rt_scene_viewport_.TopLeftY));
+  if (scene_color) {
+    PushTransitionBarrier(scene_color, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                          scene_color_state);
+  }
   rt_accel_->FinishFrame(deferred_command_list_);
   // Both bound compute pipelines of their own: the guest's must be set again.
   current_guest_pipeline_ = nullptr;
@@ -2582,7 +2623,8 @@ void D3D12CommandProcessor::RtCompositeShadows() {
   const float strength = float(REXCVAR_GET(rt_shadow_strength));
   const RtPreviousDraw& draw = rt_previous_draw_;
   // shortcut: host render targets (RTV path) only; the ROV path has no render target to blend into.
-  if ((strength <= 0.0f && REXCVAR_GET(rt_ao_strength) <= 0.0) || !draw.valid || !(draw.bound_render_targets & 0b10) ||
+  if ((strength <= 0.0f && REXCVAR_GET(rt_ao_strength) <= 0.0 &&
+       REXCVAR_GET(rt_gi_strength) <= 0.0) || !draw.valid || !(draw.bound_render_targets & 0b10) ||
       !rt_shadow_pass_->mask() ||
       render_target_cache_->GetPath() != RenderTargetCache::Path::kHostRenderTargets) {
     return;
@@ -2616,12 +2658,14 @@ void D3D12CommandProcessor::RtCompositeShadows() {
     uint32_t mask_width, mask_height;
     float strength;
     float ao_strength;
+    float gi_strength;
   } constants = {{viewport.TopLeftX, viewport.TopLeftY},
                  {viewport.Width, viewport.Height},
                  rt_shadow_pass_->mask_width(),
                  rt_shadow_pass_->mask_height(),
                  std::clamp(strength, 0.0f, 1.0f),
-                 std::clamp(float(REXCVAR_GET(rt_ao_strength)), 0.0f, 1.0f)};
+                 std::clamp(float(REXCVAR_GET(rt_ao_strength)), 0.0f, 1.0f),
+                 std::clamp(float(REXCVAR_GET(rt_gi_strength)), 0.0f, 4.0f)};
   SetExternalGraphicsRootSignature(rt_shadow_pass_->composite_root_signature());
   deferred_command_list_.D3DSetGraphicsRoot32BitConstants(0, sizeof(constants) / sizeof(uint32_t),
                                                           &constants, 0);
