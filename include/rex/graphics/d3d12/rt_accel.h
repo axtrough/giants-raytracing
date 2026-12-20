@@ -24,8 +24,11 @@ class RtAccel {
  public:
   static constexpr uint64_t kStreamOutBytes = uint64_t(64) << 20;
   static constexpr uint32_t kMaxDraws = 4096;
-  // A stream output vertex: host clip xyz, then the view-space normal xyz (unused without one).
-  static constexpr uint32_t kVertexStride = 24;
+  // Geometry offsets keep their flags in bits 27-31 (kGeometryEntryBytes).
+  static_assert(kStreamOutBytes <= (uint64_t(1) << 27));
+  // A stream output vertex: host clip xyz, the view-space normal xyz, the albedo's texture
+  // coordinate xy (each a gap without one): RT_VERTEX_STRIDE in rt_layout.hlsli.
+  static constexpr uint32_t kVertexStride = 32;
 
   // False when the device has no DXR tier 1.0.
   bool Initialize(ID3D12Device* device, D3D12_RAYTRACING_TIER tier);
@@ -36,9 +39,18 @@ class RtAccel {
   // see_through: cut-out or blended (leaves): built non-opaque, so shadow and occlusion rays skip
   // it (RAY_FLAG_CULL_NON_OPAQUE), and flagged in bit 31 of its geometry offset for camera rays.
   // has_normal: its vertices carry a normal, and its pixels are relit (bit 30) with `light`, the
-  // draw's own sun colour (rgb) and summed ambient (rgb).
+  // draw's own sun colour (rgb) and summed ambient (rgb), light[6] 1 if it had a specular term.
+  // mirror: it samples a copy of the scene (Giants' water and crystals): it reflects (bit 27).
   D3D12_STREAM_OUTPUT_BUFFER_VIEW AddStreamOutDraw(uint32_t vertex_count, bool see_through,
-                                                   bool has_normal, const float light[6]);
+                                                   bool has_normal, const float light[7],
+                                                   bool mirror);
+  // The last added draw's textures, once known (after its texture request): bindless SRV
+  // indices of its albedo and specular map, RT_NO_TEXTURE for none.
+  void SetLastDrawTextures(uint32_t albedo, uint32_t specular_map);
+  // The last added draw's pixel shader hash, for rt_probe.
+  void SetLastDrawShader(uint64_t hash) {
+    if (!draws_.empty()) draws_.back().shader_hash = hash;
+  }
   uint32_t frame_draw_count() const { return uint32_t(draws_.size()); }
   // Draws streamed since the last build (BuildFrame): what the next composite has to light.
   bool has_fresh_draws() const { return fresh_from_ < draws_.size(); }
@@ -68,9 +80,8 @@ class RtAccel {
   D3D12_GPU_VIRTUAL_ADDRESS stream_out_address() const {
     return stream_out_->GetGPUVirtualAddress();
   }
-  // Per geometry, 32 bytes: uint byte offset in the stream output | flags (bit 31 see-through,
-  // 30 relit, 29 fresh), float3 sun colour, float3 ambient colour, padding.
-  static constexpr uint32_t kGeometryEntryBytes = 32;
+  // Per geometry: RT_GEOMETRY_ENTRY_BYTES (rt_layout.hlsli has the fields).
+  static constexpr uint32_t kGeometryEntryBytes = 48;
   D3D12_GPU_VIRTUAL_ADDRESS geometry_offsets_address() const { return geometry_offsets_address_; }
   uint64_t last_vertex_count() const { return last_vertex_count_; }
 
@@ -80,7 +91,11 @@ class RtAccel {
     uint32_t vertex_count;
     bool see_through;
     bool has_normal;
-    float light[6];  // relit: the draw's own sun colour and summed ambient
+    float light[7];  // relit: the draw's own sun colour, summed ambient and specular flag
+    bool mirror;
+    uint32_t albedo;        // bindless SRV index, RT_NO_TEXTURE none
+    uint32_t specular_map;
+    uint64_t shader_hash;
   };
   struct Job {
     RtAccel* accel;

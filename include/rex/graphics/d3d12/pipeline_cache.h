@@ -86,10 +86,12 @@ class PipelineCache {
   // Asks for rt_stream_out in the next ConfigurePipeline; whether it got it (only a plain vertex
   // shader drawing triangles can) is rt_stream_out_applied() after.
   // normal_index: the packed TEXCOORD index of the view-space normal to stream after the
-  // position, or -1 for none.
-  void SetNextRtStreamOut(bool requested, int32_t normal_index = -1) {
+  // position, or -1 for none. uv_index: the packed TEXCOORD index whose xy goes after it (the
+  // albedo's texture coordinate), or -1 for none.
+  void SetNextRtStreamOut(bool requested, int32_t normal_index = -1, int32_t uv_index = -1) {
     rt_stream_out_requested_ = requested;
     rt_stream_out_normal_index_ = normal_index;
+    rt_stream_out_uv_index_ = uv_index;
   }
   bool rt_stream_out_applied() const { return rt_stream_out_applied_; }
 
@@ -234,12 +236,14 @@ class PipelineCache {
     // A draw at 1x under draw_resolution_scale_threshold: slope-scaled depth bias unscaled.
     uint32_t resolution_scale_native : 1;             // 28
     // Ray tracing: the vertex shader's host clip-space positions (xyz) also go to stream output
-    // slot 0, a triangle list (RtAccel builds its structure from them), 24 bytes a vertex: then
-    // the xyz of TEXCOORD[rt_stream_out_normal_index] if rt_stream_out_normal (the view-space
-    // normal), else a gap.
+    // slot 0, a triangle list (RtAccel builds its structure from them), RT_VERTEX_STRIDE bytes a
+    // vertex: then the xyz of TEXCOORD[rt_stream_out_normal_index] if rt_stream_out_normal (the
+    // view-space normal), else a gap, then the xy of TEXCOORD[rt_stream_out_uv_index] if
+    // rt_stream_out_uv, else a gap.
     uint32_t rt_stream_out : 1;                       // 29
     uint32_t rt_stream_out_normal : 1;                // 30
-    uint32_t rt_unused : 2;                           // 32 (always 0)
+    uint32_t rt_stream_out_uv : 1;                    // 31
+    uint32_t rt_unused : 1;                           // 32 (always 0)
 
     uint32_t stencil_write_mask : 8;                   // 8
     xenos::StencilOp stencil_front_fail_op : 3;        // 11
@@ -253,10 +257,12 @@ class PipelineCache {
 
     PipelineRenderTarget render_targets[xenos::kMaxColorRenderTargets];
 
-    // Which TEXCOORD streams out as the normal (rt_stream_out_normal); 0 otherwise.
+    // Which TEXCOORD streams out as the normal (rt_stream_out_normal) and as the texture
+    // coordinate (rt_stream_out_uv); 0 otherwise.
     uint32_t rt_stream_out_normal_index;
+    uint32_t rt_stream_out_uv_index;
 
-    static constexpr uint32_t kVersion = 0x20261220;
+    static constexpr uint32_t kVersion = 0x20261221;
   });
 
   REXPACKEDSTRUCT(PipelineStoredDescription, {
@@ -462,6 +468,7 @@ class PipelineCache {
   bool rt_stream_out_requested_ = false;
   bool rt_stream_out_applied_ = false;
   int32_t rt_stream_out_normal_index_ = -1;
+  int32_t rt_stream_out_uv_index_ = -1;
 };
 
 }  // namespace rex::graphics::d3d12

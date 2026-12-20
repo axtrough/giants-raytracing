@@ -849,6 +849,8 @@ class D3D12CommandProcessor : public CommandProcessor {
   int32_t RtLitSunRegister(const D3D12Shader* pixel_shader,
                            int32_t* normal_interpolator_out = nullptr) const;
   static int32_t RtNormalInterpolator(const D3D12Shader& pixel_shader, int32_t sun);
+  bool RtSamplesSceneCopy(const D3D12Shader& pixel_shader) const;
+  void RtNoteSceneCopy(uint32_t address, uint32_t length);
   // This draw's pixel constants get the lights removed (light 0's direction register), or -1.
   int32_t rt_relight_sun_register_ = -1;
   bool rt_has_light_colors_ = false;  // this frame had relit draws (stats)
@@ -875,6 +877,12 @@ class D3D12CommandProcessor : public CommandProcessor {
   uint32_t rt_draws_since_copy_ = 0;
   uint32_t rt_leftover_draws_ = 0;      // relit draws after the frame's last composite (stats)
   bool rt_composite_skipped_ = false;  // traced, but not blended in (stats)
+  // The last scene copies (resolves a composite went into): guest address and length.
+  std::pair<uint32_t, uint32_t> rt_scene_copies_[8] = {};
+  uint32_t rt_scene_copy_next_ = 0;
+  bool rt_copy_composited_ = false;
+  bool rt_log_geometry_ = false;  // rt_probe: log this frame's draws with their geometry index
+  uint32_t rt_probe_frames_ = 0;
   // The last streamed-out draw's viewport: the scene's, which the mask covers.
   D3D12_VIEWPORT rt_scene_viewport_ = {};
   bool rt_composited_ = false;

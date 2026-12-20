@@ -24,6 +24,8 @@
 #include <rex/perf/counter.h>
 #include <rex/graphics/d3d12/command_processor.h>
 
+#include "../shaders/rt_layout.hlsli"
+
 #include <string>
 #include <cstdlib>
 #include <regex>
@@ -46,6 +48,7 @@
 REXCVAR_DECLARE(bool, present_use_actual_aspect);
 // Defined in ui/window.cpp.
 REXCVAR_DECLARE(std::string, resolution);
+REXCVAR_DECLARE(std::string, rt_probe);
 // Defined in d3d12/pipeline_cache.cpp.
 REXCVAR_DECLARE(bool, d3d12_await_pipelines_at_submission_end);
 
@@ -82,7 +85,8 @@ REXCVAR_DEFINE_DOUBLE(rt_gi_strength, 0.5, "GPU/D3D12",
 
 REXCVAR_DEFINE_BOOL(rt_relight, true, "GPU/D3D12",
                     "With rt_accel: take the game's own lights out of its lit shaders and light "
-                    "them only with ray tracing (sun with shadows, sky with occlusion, bounce)");
+                    "them only with ray tracing (sun with shadows, sky with occlusion, bounce)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_BOOL(rt_log_frames, false, "GPU/D3D12",
                     "Log which interpolator each lit pixel shader's normal is in");
@@ -94,7 +98,8 @@ REXCVAR_DEFINE_INT32(rt_shadow_view, 0, "GPU/D3D12",
                      "Ray tracing debug view over the picture: 0 off, 1 shadow mask colour-coded "
                      "(yellow lit, blue shadow, magenta no surface), 2 darken the shadows, 3 bounce "
                      "light (GI), 4 ambient occlusion, 5 hit depth, 6 shadow, GI, AO and depth in "
-                     "quadrants")
+                     "quadrants, 7 bounce light rays as lines (green hit on screen, yellow off "
+                     "screen, red missed)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_BOOL(d3d12_bindless, true, "GPU/D3D12", "Use bindless resources where available")
@@ -2085,6 +2090,13 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
     // The frame's stream output cleared for the next one (draws after its last composite are
     // left unlit by ray tracing).
     rt_leftover_draws_ = rt_accel_ && rt_accel_->has_fresh_draws() ? 1 : 0;
+    // Scene copies are sampled in the frame that made them: none carry over, so memory reused for
+    // another texture later isn't taken for one (and made a mirror).
+    std::fill(std::begin(rt_scene_copies_), std::end(rt_scene_copies_),
+              std::pair<uint32_t, uint32_t>{});
+    rt_copy_composited_ = false;
+    rt_log_geometry_ = !REXCVAR_GET(rt_probe).empty() && (++rt_probe_frames_ % 300) == 1;
+    if (rt_shadow_pass_) rt_shadow_pass_->NextFrame();
     if (rt_accel_ && rt_accel_->frame_draw_count() && BeginSubmission(true)) {
       rt_accel_->EndFrame(deferred_command_list_, submission_current_);
     }
@@ -2653,7 +2665,9 @@ void D3D12CommandProcessor::RtCompositeShadows() {
                             rt_accel_->stream_out_address(), rt_accel_->geometry_offsets_address(),
                             rt_clip_from_view_, scene_color_view.second, scene_color != nullptr,
                             int32_t(rt_scene_viewport_.TopLeftX),
-                            int32_t(rt_scene_viewport_.TopLeftY));
+                            int32_t(rt_scene_viewport_.TopLeftY),
+                            bindless_resources_used_ ? view_bindless_heap_gpu_start_
+                                                     : D3D12_GPU_DESCRIPTOR_HANDLE{});
   if (scene_color) {
     PushTransitionBarrier(scene_color, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                           scene_color_state);
@@ -2666,7 +2680,8 @@ void D3D12CommandProcessor::RtCompositeShadows() {
   const float strength = float(REXCVAR_GET(rt_shadow_strength));
   const RtPreviousDraw& draw = rt_previous_draw_;
   // shortcut: host render targets (RTV path) only; the ROV path has no render target to blend into.
-  if ((strength <= 0.0f && REXCVAR_GET(rt_ao_strength) <= 0.0 &&
+  // Relit draws lost their own lights: they always need the composite, whatever the strengths.
+  if ((!REXCVAR_GET(rt_relight) && strength <= 0.0f && REXCVAR_GET(rt_ao_strength) <= 0.0 &&
        REXCVAR_GET(rt_gi_strength) <= 0.0) || !draw.valid || !(draw.bound_render_targets & 0b10) ||
       !rt_shadow_pass_->mask() ||
       render_target_cache_->GetPath() != RenderTargetCache::Path::kHostRenderTargets) {
@@ -2734,6 +2749,25 @@ void D3D12CommandProcessor::RtCompositeShadows() {
   }
 }
 
+
+void D3D12CommandProcessor::RtNoteSceneCopy(uint32_t address, uint32_t length) {
+  // The scene's copies (resolves a composite went into): draws sampling one are water and glass.
+  if (!rt_copy_composited_ || !length) return;
+  rt_copy_composited_ = false;
+  rt_scene_copies_[rt_scene_copy_next_] = {address, length};
+  rt_scene_copy_next_ = (rt_scene_copy_next_ + 1) % uint32_t(std::size(rt_scene_copies_));
+}
+
+bool D3D12CommandProcessor::RtSamplesSceneCopy(const D3D12Shader& pixel_shader) const {
+  const RegisterFile& regs = *register_file_;
+  for (const Shader::TextureBinding& binding : pixel_shader.texture_bindings()) {
+    const uint32_t address = regs.GetTextureFetch(binding.fetch_constant).base_address << 12;
+    for (const auto& [start, length] : rt_scene_copies_) {
+      if (length && address >= start && address < start + length) return true;
+    }
+  }
+  return false;
+}
 
 int32_t D3D12CommandProcessor::RtNormalInterpolator(const D3D12Shader& pixel_shader,
                                                     int32_t sun) {
@@ -3053,9 +3087,16 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   // alpha test against their textures. Draws that write no colour (invisible blockers,
   // depth-only passes) are left out.
   const auto rt_colorcontrol = regs.Get<reg::RB_COLORCONTROL>();
+  // An alpha test passing nearly every pixel (Giants: alpha >= 0.004 on big opaque meshes) cuts
+  // nothing out: those stay solid, casting shadows.
+  const float rt_alpha_ref = regs.Get<float>(XE_GPU_REG_RB_ALPHA_REF);
+  const bool rt_alpha_test_passes_all =
+      (rt_colorcontrol.alpha_func == xenos::CompareFunction::kGreater ||
+       rt_colorcontrol.alpha_func == xenos::CompareFunction::kGreaterEqual) &&
+      rt_alpha_ref < 0.05f;
   const bool rt_cutout =
       (rt_colorcontrol.alpha_test_enable &&
-       rt_colorcontrol.alpha_func != xenos::CompareFunction::kAlways) ||
+       rt_colorcontrol.alpha_func != xenos::CompareFunction::kAlways && !rt_alpha_test_passes_all) ||
       rt_colorcontrol.alpha_to_mask_enable || (pixel_shader && pixel_shader->kills_pixels());
   if (rt_accel_ && normalized_depth_control.z_enable &&
       normalized_depth_control.z_write_enable && !memexport_used && (normalized_color_mask & 0b111) &&
@@ -3081,7 +3122,9 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   int32_t rt_normal_index = -1;
   int32_t rt_sun_register = -1;
   // Only once the frame's camera is known (from an earlier draw), so its composite can trace.
-  if (rt_stream_out_vertices && rt_has_projection_ && REXCVAR_GET(rt_relight)) {
+  // Not on the ROV path: it has no composite to give the light back.
+  if (rt_stream_out_vertices && rt_has_projection_ && REXCVAR_GET(rt_relight) &&
+      render_target_cache_->GetPath() == RenderTargetCache::Path::kHostRenderTargets) {
     int32_t normal_interpolator = -1;
     rt_sun_register = RtLitSunRegister(pixel_shader, &normal_interpolator);
     if (rt_sun_register >= 0 && ((interpolator_mask >> normal_interpolator) & 1)) {
@@ -3090,7 +3133,10 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
           rex::bit_count(interpolator_mask & ((uint32_t(1) << normal_interpolator) - 1)));
     }
   }
-  pipeline_cache_->SetNextRtStreamOut(rt_stream_out_vertices != 0, rt_normal_index);
+  // Giants' shaders sample their albedo (fetch constant 0) at interpolator 0's xy: streamed too,
+  // for the trace to read the draw's materials (packed: interpolator 0 is TEXCOORD0 if used).
+  const int32_t rt_uv_index = (interpolator_mask & 1) ? 0 : -1;
+  pipeline_cache_->SetNextRtStreamOut(rt_stream_out_vertices != 0, rt_normal_index, rt_uv_index);
   void* pipeline_handle;
   ID3D12RootSignature* root_signature;
   if (!pipeline_cache_->ConfigurePipeline(
@@ -3109,18 +3155,45 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   if (rt_stream_out_vertices) {
     // This draw's own lights for its composite: light 0 (the sun) and the summed ambient. They
     // differ between draws (some shaders' ambient is ten times the rest's).
-    float light[6] = {};
+    float light[7] = {};
     if (rt_normal_index >= 0) {
-      float c[6][4];
+      float c[7][4];
       std::memcpy(c, &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + 4 * 256], sizeof(c));
       for (int k = 0; k < 3; ++k) {
         light[k] = c[0][k];
         light[3 + k] = c[3][k] + c[4][k] + c[5][k];
       }
+      // The shaders with their light directions at c9-c11 had a specular term (taken out with
+      // the lights): the trace gives it back.
+      light[6] = rt_sun_register == 9 ? 1.0f : 0.0f;
     }
+    // Draws sampling the scene's copy (water, crystals) reflect.
+    const bool rt_mirror = pixel_shader && RtSamplesSceneCopy(*pixel_shader);
     const D3D12_STREAM_OUTPUT_BUFFER_VIEW view = rt_accel_->AddStreamOutDraw(
-        rt_stream_out_vertices, rt_cutout, rt_normal_index >= 0, light);
+        rt_stream_out_vertices, rt_cutout, rt_normal_index >= 0, light, rt_mirror);
     deferred_command_list_.D3DSOSetTarget(&view);
+    if (pixel_shader) rt_accel_->SetLastDrawShader(pixel_shader->ucode_data_hash());
+    if (rt_log_geometry_ && pixel_shader) {
+      // rt_probe's geometry index is this draw's place in the frame.
+      REXLOG_INFO("RtGeom {}: ps {:016X} relit {} cutout {} mirror {} {} vertices",
+                  rt_accel_->frame_draw_count() - 1, pixel_shader->ucode_data_hash(),
+                  rt_normal_index >= 0, rt_cutout, rt_mirror, rt_stream_out_vertices);
+    }
+    if (REXCVAR_GET(rt_log_frames) && pixel_shader) {
+      // Which streamed draws count as see-through, and why (finding characters marked so).
+      static std::vector<uint64_t> logged;
+      const uint64_t key = pixel_shader->ucode_data_hash() ^ (uint64_t(rt_cutout) << 63);
+      if (logged.size() < 200 && std::find(logged.begin(), logged.end(), key) == logged.end()) {
+        logged.push_back(key);
+        const float alpha_ref = regs.Get<float>(XE_GPU_REG_RB_ALPHA_REF);
+        REXLOG_INFO("RtDraw: ps {:016X} relit {} cutout {} (alpha test {} func {} ref {:.3f}, "
+                    "alpha to mask {}, kills {}), {} vertices, mirror {}",
+                    pixel_shader->ucode_data_hash(), rt_normal_index >= 0, rt_cutout,
+                    bool(rt_colorcontrol.alpha_test_enable), int(rt_colorcontrol.alpha_func),
+                    alpha_ref, bool(rt_colorcontrol.alpha_to_mask_enable),
+                    pixel_shader->kills_pixels(), rt_stream_out_vertices, rt_mirror);
+      }
+    }
     if (rt_normal_index >= 0) {
       rt_relight_sun_register_ = rt_sun_register;
       rt_has_light_colors_ = true;
@@ -3196,6 +3269,24 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
       vertex_shader->GetUsedTextureMaskAfterTranslation() |
       (pixel_shader != nullptr ? pixel_shader->GetUsedTextureMaskAfterTranslation() : 0);
   texture_cache_->RequestTextures(used_texture_mask);
+  if (rt_stream_out_vertices && pixel_shader && bindless_resources_used_ && rt_uv_index >= 0) {
+    // The streamed draw's materials, by Giants' slots: albedo in fetch constant 0, specular map in
+    // 6 (every lit shader of the game), both 2D at interpolator 0. Bindless indices stay valid
+    // for the frame's trace.
+    uint32_t rt_textures[2] = {RT_NO_TEXTURE, RT_NO_TEXTURE};
+    for (const D3D12Shader::TextureBinding& binding : pixel_shader->GetTextureBindingsAfterTranslation()) {
+      const int slot = binding.fetch_constant == 0 ? 0 : binding.fetch_constant == 6 ? 1 : -1;
+      if (slot < 0 || binding.dimension != xenos::FetchOpDimension::k2D || binding.is_signed) {
+        continue;
+      }
+      const uint32_t index = texture_cache_->GetActiveTextureBindlessSRVIndex(binding);
+      // The null textures (nothing bound) count as none.
+      if (index >= uint32_t(SystemBindlessView::kUnboundedSRVsStart) + 3) {
+        rt_textures[slot] = index;
+      }
+    }
+    rt_accel_->SetLastDrawTextures(rt_textures[0], rt_textures[1]);
+  }
 
   // Bind the pipeline after configuring it and doing everything that may bind
   // other pipelines.
@@ -3710,7 +3801,8 @@ bool D3D12CommandProcessor::IssueCopy() {
   // effects; early in a level the main pass is split too): every resolve with draws streamed since
   // the last composite gets one, with the whole frame's geometry so far casting shadows and only
   // the pixels of those fresh draws lit, so each pixel is lit once however the frame is split.
-  if (rt_accel_ && rt_accel_->has_fresh_draws()) {
+  rt_copy_composited_ = rt_accel_ && rt_accel_->has_fresh_draws();
+  if (rt_copy_composited_) {
     rt_composited_ = true;
     RtCompositeShadows();
   }
@@ -3724,6 +3816,7 @@ bool D3D12CommandProcessor::IssueCopy() {
       return false;
     }
     NoteResolvedRange(written_address, written_length, ResolveCopyBitsPerPixel(), written_scaled);
+    RtNoteSceneCopy(written_address, written_length);
     return true;
   }
   return IssueCopy_ReadbackResolvePath();
@@ -3741,6 +3834,7 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
     return true;
   }
   NoteResolvedRange(written_address, written_length, ResolveCopyBitsPerPixel(), written_scaled);
+  RtNoteSceneCopy(written_address, written_length);
   // Only the resolves the settings ask for (readback_resolve_max_size / _addresses): the
   // full-screen ones are the costly copies, and a game usually reads one known result.
   if (!IsResolveReadbackWanted(written_address, written_length)) {

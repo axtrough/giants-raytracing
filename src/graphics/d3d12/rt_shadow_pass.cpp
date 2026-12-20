@@ -10,6 +10,7 @@
 #include <rex/logging.h>
 #include <rex/ui/d3d12/d3d12_util.h>
 
+#include "../shaders/rt_layout.hlsli"
 #include "../shaders/bytecode/d3d12_6_5/rt_shadow_cs.h"
 #include "../shaders/bytecode/d3d12_6_5/rt_shadow_view_cs.h"
 #include "../shaders/bytecode/d3d12_6_5/rt_shadow_composite_ps.h"
@@ -42,6 +43,23 @@ REXCVAR_DEFINE_INT32(rt_gi_rays, 2, "GPU/D3D12",
 REXCVAR_DEFINE_DOUBLE(rt_gi_distance, 20.0, "GPU/D3D12",
                       "How far bounce light rays reach, in the game's view space units")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_DOUBLE(rt_emissive_strength, 1.0, "GPU/D3D12",
+                      "Glow of bright saturated texture parts (eyes, gems, glowing tips, fire) on "
+                      "characters and props: they stay bright in shadow and light their "
+                      "surroundings through bounce light; 0 none")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_DOUBLE(rt_reflection_strength, 1.0, "GPU/D3D12",
+                      "Reflections on water and glass (draws that sample the scene's copy) and on "
+                      "polished parts by their specular map (metal), times Fresnel; 0 off")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_STRING(rt_probe, "", "GPU/D3D12",
+                      "\"X Y\": with rt_shadow_debug, log which streamed draw (geometry index) is "
+                      "seen at that mask pixel; with it set, rt_log the frame's draws by index")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_DOUBLE(rt_specular_strength, 1.0, "GPU/D3D12",
+                      "Sun highlights (GGX, Fresnel) on surfaces the game gave a specular term, "
+                      "shadowed by the traced sun ray; 0 none")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_DOUBLE(rt_shadow_bias, 0.02, "GPU/D3D12",
                       "How far the shadow ray starts back along the primary ray")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -69,7 +87,7 @@ bool RtShadowPass::Initialize(const ui::d3d12::D3D12Provider& provider) {
   ID3D12Device* device = provider.GetDevice();
   device_ = device;
 
-  D3D12_ROOT_PARAMETER parameters[6] = {};
+  D3D12_ROOT_PARAMETER parameters[7] = {};
   parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
   parameters[0].Constants.ShaderRegister = 0;
   parameters[0].Constants.Num32BitValues = sizeof(Constants) / 4;
@@ -88,9 +106,29 @@ bool RtShadowPass::Initialize(const ui::d3d12::D3D12Provider& provider) {
   parameters[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
   parameters[5].DescriptorTable.NumDescriptorRanges = 1;
   parameters[5].DescriptorTable.pDescriptorRanges = &color_range;
+  // The draws' textures: the whole bindless view heap (Texture2DArray views, as Xenia makes them),
+  // indexed by RtAccel's absolute descriptor indices.
+  D3D12_DESCRIPTOR_RANGE texture_range = {};
+  texture_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+  texture_range.NumDescriptors = UINT_MAX;
+  texture_range.BaseShaderRegister = 0;
+  texture_range.RegisterSpace = 1;
+  parameters[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+  parameters[6].DescriptorTable.NumDescriptorRanges = 1;
+  parameters[6].DescriptorTable.pDescriptorRanges = &texture_range;
+  D3D12_STATIC_SAMPLER_DESC sampler = {};
+  sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+  sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+  sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+  sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+  sampler.MaxLOD = D3D12_FLOAT32_MAX;
+  sampler.ShaderRegister = 0;
+  sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
   D3D12_ROOT_SIGNATURE_DESC root_desc = {};
-  root_desc.NumParameters = 6;
+  root_desc.NumParameters = 7;
   root_desc.pParameters = parameters;
+  root_desc.NumStaticSamplers = 1;
+  root_desc.pStaticSamplers = &sampler;
   root_signature_.Attach(ui::d3d12::util::CreateRootSignature(provider, root_desc));
   if (!root_signature_) {
     return false;
@@ -197,17 +235,40 @@ void RtShadowPass::Dispatch(DeferredCommandList& commands, D3D12_GPU_VIRTUAL_ADD
                             D3D12_GPU_VIRTUAL_ADDRESS geometry_offsets,
                             const float clip_from_view[16],
                             D3D12_GPU_DESCRIPTOR_HANDLE scene_color, bool scene_color_valid,
-                            int32_t color_offset_x, int32_t color_offset_y) {
+                            int32_t color_offset_x, int32_t color_offset_y,
+                            D3D12_GPU_DESCRIPTOR_HANDLE bindless_views) {
   while (!jobs_.empty() && jobs_.front()->submission <= completed_submission) {
     if (jobs_.front()->readback) {
       const Job& done = *jobs_.front();
       const size_t count = size_t(done.constants.width) * done.constants.height;
+      const uint32_t cells = ((done.constants.width + RT_RAY_GRID - 1) / RT_RAY_GRID) *
+                             ((done.constants.height + RT_RAY_GRID - 1) / RT_RAY_GRID);
       void* mapped;
       if (SUCCEEDED(done.readback->Map(0, nullptr, &mapped))) {
         const float* values = static_cast<const float*>(mapped);
         size_t lit = 0, shadow = 0, empty = 0;
         for (size_t i = 0; i < count; ++i) {
-          (values[i * 8] > 0.75f ? lit : values[i * 8] < 0.25f ? shadow : empty)++;
+          const float shadow_value = values[i * (RT_MASK_STRIDE / 4)];
+          (shadow_value > 0.75f ? lit : shadow_value < 0.25f ? shadow : empty)++;
+        }
+        if (done.constants.probe != 0xFFFFFFFFu) {
+          // After the pixels and the ray lines: geometry index + 1 (0: nothing hit).
+          // One slot per pass of the frame (the last pass's for the rest).
+          for (uint32_t slot = 0; slot < RT_PROBE_SLOTS; ++slot) {
+            uint32_t probed[4];
+            std::memcpy(probed,
+                        static_cast<const uint8_t*>(mapped) + count * RT_MASK_STRIDE +
+                            cells * RT_RAY_SLOTS * RT_RAY_SLOT_BYTES + slot * 16,
+                        sizeof(probed));
+            if (!probed[0]) continue;
+            // Flags: bits 0-4 the entry's bits 27-31 (mirror, -, fresh, relit, see-through),
+            // bit 8 has an albedo texture.
+            REXLOG_INFO("RtProbe: pixel {} {} pass {} sees geometry {}, ps {:016X}, relit {} "
+                        "albedo {}",
+                        done.constants.probe & 0x1FFF, (done.constants.probe >> 13) & 0x1FFF,
+                        slot, probed[0] - 1, uint64_t(probed[1]) | (uint64_t(probed[2]) << 32),
+                        (probed[3] >> 3) & 1, (probed[3] >> 8) & 1);
+          }
         }
         done.readback->Unmap(0, nullptr);
         REXLOG_INFO("RtShadowPass: mask {}x{}: {:.1f}% lit, {:.1f}% shadowed, {:.1f}% no surface, "
@@ -241,9 +302,17 @@ void RtShadowPass::Dispatch(DeferredCommandList& commands, D3D12_GPU_VIRTUAL_ADD
   job->positions = positions;
   job->geometry_offsets = geometry_offsets;
   job->scene_color = scene_color;
+  // Without bindless no draw has a texture index: any valid table will do.
+  job->bindless_views = bindless_views.ptr ? bindless_views : scene_color;
 
   // Grown only: Giants draws its scene in two tiles of different sizes, each traced in turn.
-  const uint64_t mask_bytes = uint64_t(width) * height * 32;  // see rt_shadow.cs.hlsl
+  // 48 bytes a pixel, then the debug rays: 4 slots of 32 bytes for every 128th pixel in x and y
+  // (rt_shadow.cs.hlsl).
+  const uint64_t mask_bytes =
+      uint64_t(width) * height * RT_MASK_STRIDE +
+      uint64_t((width + RT_RAY_GRID - 1) / RT_RAY_GRID) * ((height + RT_RAY_GRID - 1) / RT_RAY_GRID) *
+          RT_RAY_SLOTS * RT_RAY_SLOT_BYTES +
+      RT_PROBE_SLOTS * 16;  // the rt_probe results
   if (!mask_ || mask_bytes > mask_->GetDesc().Width) {
     D3D12_HEAP_PROPERTIES heap = {};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -288,10 +357,18 @@ void RtShadowPass::Dispatch(DeferredCommandList& commands, D3D12_GPU_VIRTUAL_ADD
   c.max_distance = float(REXCVAR_GET(rt_shadow_max_distance));
   c.ao_radius = float(REXCVAR_GET(rt_ao_radius));
   c.ao_rays = uint32_t(std::clamp(REXCVAR_GET(rt_ao_rays), 0, 64));
+  c.reflection_strength = float(std::clamp(REXCVAR_GET(rt_reflection_strength), 0.0, 10.0));
+  c.emissive_strength = float(std::clamp(REXCVAR_GET(rt_emissive_strength), 0.0, 100.0));
+  c.specular_strength = float(std::clamp(REXCVAR_GET(rt_specular_strength), 0.0, 10.0));
   c.sun_radius = std::tan(float(std::clamp(REXCVAR_GET(rt_shadow_softness), 0.0, 20.0)) *
                           3.14159265f / 180.0f);
   c.width = width;
   c.height = height;
+  unsigned probe_x, probe_y;
+  c.probe = std::sscanf(REXCVAR_GET(rt_probe).c_str(), "%u %u", &probe_x, &probe_y) == 2 &&
+                    probe_x < width && probe_y < height
+                ? probe_x | (probe_y << 13) | (std::min(pass_in_frame_, 15u) << 26)
+                : 0xFFFFFFFFu;
 
   if (REXCVAR_GET(rt_shadow_debug) && (++debug_counter_ % 300) == 1) {
     D3D12_HEAP_PROPERTIES heap = {};
@@ -304,6 +381,7 @@ void RtShadowPass::Dispatch(DeferredCommandList& commands, D3D12_GPU_VIRTUAL_ADD
       job->readback.Reset();
     }
   }
+  ++pass_in_frame_;
   commands.D3DCallback(&RtShadowPass::Record, job.get());
   jobs_.push_back(std::move(job));
 }
@@ -323,6 +401,7 @@ void RtShadowPass::Record(ID3D12GraphicsCommandList* command_list, void* context
   command_list->SetComputeRootShaderResourceView(3, job.positions);
   command_list->SetComputeRootShaderResourceView(4, job.geometry_offsets);
   command_list->SetComputeRootDescriptorTable(5, job.scene_color);
+  command_list->SetComputeRootDescriptorTable(6, job.bindless_views);
   command_list->Dispatch((job.constants.width + 7) / 8, (job.constants.height + 7) / 8, 1);
   D3D12_RESOURCE_BARRIER barrier = {};
   barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;

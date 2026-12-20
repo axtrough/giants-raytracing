@@ -40,7 +40,10 @@ class RtShadowPass {
                 // shader-visible table with a Texture2DMS SRV of the scene's colour (null SRV and
                 // gi off if none) and where the scene viewport starts in it.
                 const float clip_from_view[16], D3D12_GPU_DESCRIPTOR_HANDLE scene_color,
-                bool scene_color_valid, int32_t color_offset_x, int32_t color_offset_y);
+                bool scene_color_valid, int32_t color_offset_x, int32_t color_offset_y,
+                // The start of the bindless view heap (the draws' textures by RtAccel's indices),
+                // or a null handle when bindless isn't used (no draw has a texture index then).
+                D3D12_GPU_DESCRIPTOR_HANDLE bindless_views);
 
   // The latest mask, valid from the frame it was recorded in; null before the first dispatch.
   ID3D12Resource* mask() const { return mask_.Get(); }
@@ -71,17 +74,25 @@ class RtShadowPass {
     float ao_radius;
     uint32_t ao_rays;
     float sun_radius;
-    float padding[2];  // HLSL starts the matrix on a 16-byte register
+    float reflection_strength;
+    float emissive_strength;  // and fills the register before the matrix
     float clip_from_view[16];
     uint32_t gi_rays;
     float gi_distance;
     int32_t color_offset[2];  // the scene viewport's origin in the colour render target
+    // rt_probe: x | y << 13 | the pass of the frame << 26, the pixel whose draw the trace writes
+    // down; 0xFFFFFFFF none.
+    uint32_t probe;
+    float specular_strength;
   };
+  // D3D12 allows 64 root signature DWORDs: these constants, 4 root views (2 each), 2 tables.
+  static_assert(sizeof(Constants) / 4 + 4 * 2 + 2 <= 64, "rt_shadow root signature too big");
   struct Job {
     RtShadowPass* pass;
     uint64_t submission;
     Constants constants;
     D3D12_GPU_DESCRIPTOR_HANDLE scene_color;
+    D3D12_GPU_DESCRIPTOR_HANDLE bindless_views;
     D3D12_GPU_VIRTUAL_ADDRESS positions, geometry_offsets;
     D3D12_GPU_VIRTUAL_ADDRESS tlas;
     Microsoft::WRL::ComPtr<ID3D12Resource> mask;
@@ -108,6 +119,11 @@ class RtShadowPass {
   uint32_t mask_width_ = 0, mask_height_ = 0;
   std::deque<std::unique_ptr<Job>> jobs_;
   uint32_t debug_counter_ = 0;
+  uint32_t pass_in_frame_ = 0;  // dispatches since NextFrame
+
+ public:
+  // At the end of each frame: the next dispatch is the next frame's first pass.
+  void NextFrame() { pass_in_frame_ = 0; }
 };
 
 }  // namespace rex::graphics::d3d12

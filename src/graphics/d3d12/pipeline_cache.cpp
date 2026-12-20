@@ -32,6 +32,8 @@
 #include <rex/filesystem.h>
 #include <rex/graphics/d3d12/command_processor.h>
 #include <rex/graphics/d3d12/pipeline_cache.h>
+
+#include "../shaders/rt_layout.hlsli"
 #include <rex/graphics/d3d12/render_target_cache.h>
 #include <rex/graphics/flags.h>
 #include <rex/graphics/format/dxbc.h>
@@ -1370,6 +1372,10 @@ bool PipelineCache::GetCurrentStateDescription(
       rt_stream_out_normal_index_ < 16;
   description_out.rt_stream_out_normal_index =
       description_out.rt_stream_out_normal ? uint32_t(rt_stream_out_normal_index_) : 0;
+  description_out.rt_stream_out_uv = description_out.rt_stream_out &&
+                                     rt_stream_out_uv_index_ >= 0 && rt_stream_out_uv_index_ < 16;
+  description_out.rt_stream_out_uv_index =
+      description_out.rt_stream_out_uv ? uint32_t(rt_stream_out_uv_index_) : 0;
   GeometryShaderKey geometry_shader_key;
   runtime_description_out.geometry_shader =
       GetGeometryShaderKey(
@@ -2925,17 +2931,23 @@ ID3D12PipelineState* PipelineCache::CreateD3D12Pipeline(
            : float(std::max(render_target_cache_.draw_resolution_scale_x(),
                             render_target_cache_.draw_resolution_scale_y())));
   state_desc.RasterizerState.DepthClipEnable = description.depth_clip ? TRUE : FALSE;
-  // Position, then the normal's TEXCOORD or a gap (a null semantic name skips components).
-  D3D12_SO_DECLARATION_ENTRY rt_stream_out_entries[2] = {{0, "SV_Position", 0, 0, 3, 0},
-                                                         {0, nullptr, 0, 0, 3, 0}};
+  // Position, then the normal's TEXCOORD or a gap, then the texture coordinate's or a gap (a null
+  // semantic name skips components). RT_VERTEX_STRIDE bytes in all.
+  D3D12_SO_DECLARATION_ENTRY rt_stream_out_entries[3] = {{0, "SV_Position", 0, 0, 3, 0},
+                                                         {0, nullptr, 0, 0, 3, 0},
+                                                         {0, nullptr, 0, 0, 2, 0}};
   if (description.rt_stream_out_normal) {
     rt_stream_out_entries[1].SemanticName = "TEXCOORD";
     rt_stream_out_entries[1].SemanticIndex = description.rt_stream_out_normal_index;
   }
-  static const UINT kRtStreamOutStride = 24;
+  if (description.rt_stream_out_uv) {
+    rt_stream_out_entries[2].SemanticName = "TEXCOORD";
+    rt_stream_out_entries[2].SemanticIndex = description.rt_stream_out_uv_index;
+  }
+  static const UINT kRtStreamOutStride = RT_VERTEX_STRIDE;
   if (description.rt_stream_out) {
     state_desc.StreamOutput.pSODeclaration = rt_stream_out_entries;
-    state_desc.StreamOutput.NumEntries = 2;
+    state_desc.StreamOutput.NumEntries = 3;
     state_desc.StreamOutput.pBufferStrides = &kRtStreamOutStride;
     state_desc.StreamOutput.NumStrides = 1;
     state_desc.StreamOutput.RasterizedStream = 0;

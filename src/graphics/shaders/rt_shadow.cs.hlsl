@@ -7,14 +7,17 @@
 // (8 bits per channel, packed).
 // Built with: dxc -T cs_6_5 -E main -Fh bytecode/d3d12_6_5/rt_shadow_cs.h -Vn rt_shadow_cs
 
+#include "rt_layout.hlsli"
+
 RaytracingAccelerationStructure scene : register(t0);
 RWByteAddressBuffer mask : register(u0);  // float4 per pixel, row-major
-// RtAccel's stream output (host clip xyz, then the view-space normal xyz: 24 bytes a vertex, a
-// triangle list per geometry) and the byte offset of each geometry in it (bit 31: see-through,
-// bit 30: relit, its normals valid, bit 29: fresh), then its light colours (RtAccel's 32-byte
-// geometry entries): the hit triangle, for its normal.
+// RtAccel's stream output and geometry entries (rt_layout.hlsli has both layouts): the hit
+// triangle, its normal, texture coordinate, light colours and textures.
 ByteAddressBuffer positions : register(t1);
 ByteAddressBuffer geometry_offsets : register(t2);
+// The draws' textures, by the absolute bindless indices in their geometry entries.
+Texture2DArray<float4> textures[] : register(t0, space1);
+SamplerState linear_sampler : register(s0);
 
 cbuffer Constants : register(b0) {
   row_major float4x4 clip_to_view;  // host clip (the scene viewport's NDC) to view space, row vectors
@@ -26,11 +29,14 @@ cbuffer Constants : register(b0) {
   float ao_radius;  // how far occluders count, view space units
   uint ao_rays;     // 0: no ambient occlusion
   float sun_radius;  // tangent of the sun disc's angular radius: soft shadow edges, 0 hard
-  float2 padding;
+  float reflection_strength;  // water and glass reflection; 0: no reflection rays
+  float emissive_strength;    // light from glowing (unlit) things; 0: none
   row_major float4x4 clip_from_view;  // the inverse of clip_to_view
   uint gi_rays;       // 0: no bounce light
   float gi_distance;
   int2 color_offset;  // the scene viewport's origin in scene_color
+  uint probe;         // rt_probe pixel, x | y << 13 | pass << 26; 0xFFFFFFFF none
+  float specular_strength;  // sun highlights; 0 none
 };
 
 // The game's own lit frame so far: bounce light takes its colour where a bounce ray lands on
@@ -50,6 +56,176 @@ float Noise(float2 p) {
 float3 Unproject(float2 ndc, float z) {
   float4 p = mul(float4(ndc, z, 1.0), clip_to_view);
   return p.xyz / p.w;
+}
+
+// Debug rays (rt_shadow_view 7): every kRayGrid-th pixel in x and y keeps its bounce light rays,
+// after the mask's pixels: kRaySlots of 32 bytes each, float2 start and end in mask pixels, uint
+// kind (0 none, 1 hit on screen, 2 hit off screen, 3 missed). The same layout is in
+// rt_shadow_view.cs.hlsl and RtShadowPass (the size).
+static const uint kRayGrid = RT_RAY_GRID;
+static const uint kRaySlots = RT_RAY_SLOTS;  // bounce light rays, the last for the reflection ray
+// The mask, 48 bytes a pixel (rt_shadow_composite.ps.hlsl reads it): float shadow, ambient, depth,
+// packed bounce light; six half floats of the draw's light colours; a flag (an earlier composite
+// lit it); packed reflection (already weighted) with its weight in the top byte; packed albedo;
+// packed glow (halved, so up to 2); pixel flags (1 glowing, 2 mirror).
+static const uint kMaskStride = RT_MASK_STRIDE;
+
+float2 ToMaskPixel(float3 p) {
+  float4 clip = mul(float4(p, 1.0), clip_from_view);
+  float2 ndc = clip.xy / max(clip.w, 1e-4);
+  return float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * float2(width, height);
+}
+
+void StoreRay(uint slot_base, uint i, float2 start, float2 end, uint kind) {
+  mask.Store4(slot_base + i * 32, uint4(asuint(start), asuint(end)));
+  mask.Store(slot_base + i * 32 + 16, kind);
+}
+
+// The light leaving point p, seen along ray_direction (a bounce or reflection ray's hit), from the
+// game's frame so far: what is drawn there if it is on screen. Surfaces the game lit itself (and
+// glowing ones, which no light formula holds) give their colour as is, so emissive parts light
+// their surroundings. Relit surfaces of this composite were drawn with their lights removed (their
+// albedo): lit here like the pixels themselves, the sun through the face normal with a shadow ray,
+// plus the draw's ambient.
+// shortcut: takes whatever is drawn at that pixel, even if something nearer covers it, and nothing
+// off screen; upgrade with a radiance cache.
+// A draw's material where a ray hit it: albedo (fetch constant 0) and specular map (6), sampled
+// at the interpolated texture coordinate, with the mip for `footprint` (the world size the ray
+// covers there).
+struct Material {
+  float3 albedo;
+  float3 specular;
+  bool has_albedo;
+  bool has_specular;
+};
+
+Material HitMaterial(uint geometry_index, uint base, float2 barycentrics, float3 v0, float3 v1,
+                     float3 v2, float footprint) {
+  Material m;
+  m.albedo = 0.0;
+  m.specular = 0.0;
+  m.has_albedo = false;
+  m.has_specular = false;
+  uint2 maps = geometry_offsets.Load2(geometry_index * RT_GEOMETRY_ENTRY_BYTES + RT_ENTRY_ALBEDO);
+  if (maps.x == RT_NO_TEXTURE && maps.y == RT_NO_TEXTURE) return m;
+  float2 uv0 = asfloat(positions.Load2(base + RT_VERTEX_UV));
+  float2 uv1 = asfloat(positions.Load2(base + RT_VERTEX_STRIDE + RT_VERTEX_UV));
+  float2 uv2 = asfloat(positions.Load2(base + 2 * RT_VERTEX_STRIDE + RT_VERTEX_UV));
+  float3 w = float3(1.0 - barycentrics.x - barycentrics.y, barycentrics.x, barycentrics.y);
+  float2 uv = uv0 * w.x + uv1 * w.y + uv2 * w.z;
+  // Texels per world unit from the triangle's areas in both spaces, times the footprint.
+  float2 duv1 = uv1 - uv0, duv2 = uv2 - uv0;
+  float uv_area = abs(duv1.x * duv2.y - duv1.y * duv2.x);
+  float world_area = max(length(cross(v1 - v0, v2 - v0)), 1e-12);
+  float uv_per_world = sqrt(uv_area / world_area);
+  if (maps.x != RT_NO_TEXTURE) {
+    Texture2DArray<float4> map = textures[NonUniformResourceIndex(maps.x)];
+    uint tw, th, layers, levels;
+    map.GetDimensions(0, tw, th, layers, levels);
+    float lod = log2(max(uv_per_world * footprint * float(max(tw, th)), 1e-6));
+    m.albedo = map.SampleLevel(linear_sampler, float3(uv, 0.0), max(lod, 0.0)).rgb;
+    m.has_albedo = true;
+  }
+  if (maps.y != RT_NO_TEXTURE) {
+    Texture2DArray<float4> map = textures[NonUniformResourceIndex(maps.y)];
+    uint tw, th, layers, levels;
+    map.GetDimensions(0, tw, th, layers, levels);
+    float lod = log2(max(uv_per_world * footprint * float(max(tw, th)), 1e-6));
+    m.specular = map.SampleLevel(linear_sampler, float3(uv, 0.0), max(lod, 0.0)).rgb;
+    m.has_specular = true;
+  }
+  return m;
+}
+
+// How much an albedo colour glows: Giants paints its glowing parts (eyes, gems, glowing tips,
+// fire) bright and saturated, with no separate glow map. 0 for ordinary colours.
+// shortcut: by colour alone, so a bright saturated painted part glows too; upgrade with a
+// per-material list if one looks wrong.
+float Glow(float3 albedo) {
+  float high = max(albedo.r, max(albedo.g, albedo.b));
+  float low = min(albedo.r, min(albedo.g, albedo.b));
+  float saturation = (high - low) / max(high, 1e-4);
+  // Hue in degrees: pure red is cloth (bandanas, gloves) far more often than light; orange fire
+  // (from about 20 degrees), green, blue glow.
+  float hue = 0.0;
+  float range = max(high - low, 1e-4);
+  if (high == albedo.r) {
+    hue = 60.0 * ((albedo.g - albedo.b) / range);
+  } else if (high == albedo.g) {
+    hue = 60.0 * ((albedo.b - albedo.r) / range + 2.0);
+  } else {
+    hue = 60.0 * ((albedo.r - albedo.g) / range + 4.0);
+  }
+  if (hue < 0.0) hue += 360.0;
+  float red_distance = min(hue, 360.0 - hue);  // degrees from pure red
+  return saturate((high - 0.8) / 0.15) * saturate((saturation - 0.75) / 0.15) *
+         saturate((red_distance - 15.0) / 10.0);
+}
+
+// The world size one pixel covers at distance t (from the projection's vertical scale).
+float PixelFootprint(float t) {
+  return 2.0 * t / (max(abs(clip_from_view[1][1]), 1e-4) * float(height));
+}
+
+// What the game's frame so far shows where p projects; false off screen.
+bool ScreenColor(float3 p, out float3 color) {
+  color = 0.0;
+  float4 clip = mul(float4(p, 1.0), clip_from_view);
+  if (clip.w <= 0.0) return false;
+  float2 p_ndc = clip.xy / clip.w;
+  int2 pixel = int2(float2(p_ndc.x * 0.5 + 0.5, 0.5 - p_ndc.y * 0.5) * float2(width, height));
+  if (any(pixel < 0) || any(pixel >= int2(width, height))) return false;
+  color = scene_color.Load(pixel + color_offset, 0).rgb;
+  return true;
+}
+
+// known: false when nothing is known of the light there (off screen and untextured).
+float3 HitRadiance(float3 p, float3 ray_direction, uint geometry_index, uint primitive,
+                   float2 barycentrics, float3x4 to_view, float footprint, out bool on_screen,
+                   out bool known) {
+  float3 screen;
+  on_screen = ScreenColor(p, screen);
+  known = on_screen;
+  uint entry = geometry_index * RT_GEOMETRY_ENTRY_BYTES;
+  uint flags = geometry_offsets.Load(entry);
+  bool relit = ((flags >> 30) & 1) != 0;
+  uint base = (flags & RT_OFFSET_MASK) + primitive * RT_TRIANGLE_STRIDE;
+  float3 v0 = mul(to_view, float4(asfloat(positions.Load3(base)), 1.0));
+  float3 v1 = mul(to_view, float4(asfloat(positions.Load3(base + RT_VERTEX_STRIDE)), 1.0));
+  float3 v2 = mul(to_view, float4(asfloat(positions.Load3(base + 2 * RT_VERTEX_STRIDE)), 1.0));
+  Material material = HitMaterial(geometry_index, base, barycentrics, v0, v1, v2, footprint);
+  // Glowing parts give light of their own, whatever lights them (not see-through cards).
+  float glow = material.has_albedo && (flags >> 31) == 0
+                   ? Glow(material.albedo) * emissive_strength * 2.0
+                   : 0.0;
+  // Lit by the game itself, or by an earlier composite this frame: its colour on screen as is.
+  if (on_screen && (!relit || ((flags >> 29) & 1) == 0)) return screen * (1.0 + glow);
+  // Relit pixels on screen show their albedo (drawn with their lights removed); else the texture.
+  if (!on_screen && !material.has_albedo) return 0.0;
+  known = true;
+  float3 albedo = on_screen ? screen : material.albedo;
+  // shortcut: an off-screen surface the game lights itself gives its albedo, as if lit evenly;
+  // upgrade with its own light colours if those draws get them.
+  if (!relit) return albedo * (1.0 + glow);
+  float3 n = normalize(cross(v1 - v0, v2 - v0));
+  if (dot(n, ray_direction) > 0.0) n = -n;
+  float n_dot_l = saturate(dot(n, light_direction));
+  float visible = 0.0;
+  if (n_dot_l > 0.0) {
+    RayDesc to_light;
+    to_light.Origin = p + n * (bias + length(p) * 0.002);
+    to_light.Direction = light_direction;
+    to_light.TMin = 0.0;
+    to_light.TMax = max_distance;
+    RayQuery<RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
+    query.TraceRayInline(scene, 0, 0xFF, to_light);
+    while (query.Proceed()) {
+    }
+    visible = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0.0 : 1.0;
+  }
+  float3 sun_color = asfloat(geometry_offsets.Load3(entry + RT_ENTRY_SUN));
+  float3 ambient_color = asfloat(geometry_offsets.Load3(entry + RT_ENTRY_AMBIENT));
+  return albedo * (2.0 * (sun_color * n_dot_l * visible + ambient_color) + glow);
 }
 
 [numthreads(8, 8, 1)]
@@ -75,21 +251,58 @@ void main(uint3 id : SV_DispatchThreadID) {
   float ambient = 1.0;
   float depth = 0.0;
   float3 bounce = 0.0;
+  float3 reflection = 0.0;  // relit: the reflected light, already weighted
+  float reflect_weight = 0.0;
+  bool ray_pixel = id.x % kRayGrid == kRayGrid / 2 && id.y % kRayGrid == kRayGrid / 2;
+  uint ray_slots = width * height * kMaskStride +
+                   ((id.y / kRayGrid) * ((width + kRayGrid - 1) / kRayGrid) + id.x / kRayGrid) *
+                       kRaySlots * RT_RAY_SLOT_BYTES;
+  if (ray_pixel && hit_query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) {
+    for (uint k = 0; k < kRaySlots; ++k) StoreRay(ray_slots, k, 0.0, 0.0, 0);  // sky: none
+  }
   // Only surfaces drawn since the last composite (fresh, bit 29) are lit here: the rest were lit
   // by an earlier composite this frame, and count as no surface (left as they are).
   uint geometry = hit_query.CommittedStatus() == COMMITTED_TRIANGLE_HIT
-                      ? geometry_offsets.Load(hit_query.CommittedGeometryIndex() * 32)
+                      ? geometry_offsets.Load(hit_query.CommittedGeometryIndex() *
+                                              RT_GEOMETRY_ENTRY_BYTES)
                       : 0u;
+  // Only a draw fresh in this pass: an earlier pass of the frame hasn't drawn the character yet,
+  // and the value stays (the mask persists) until a later pass draws there.
+  if (probe != 0xFFFFFFFFu && id.x == (probe & 0x1FFFu) && id.y == ((probe >> 13) & 0x1FFFu) &&
+      ((geometry >> 29) & 1)) {
+    // After the pixels and the ray lines (RtShadowPass reads it back).
+    uint cells = ((width + kRayGrid - 1) / kRayGrid) * ((height + kRayGrid - 1) / kRayGrid);
+    // Geometry index + 1 (0: nothing hit), then its draw's pixel shader hash.
+    bool probe_hit = hit_query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+    uint probe_entry = probe_hit ? hit_query.CommittedGeometryIndex() * RT_GEOMETRY_ENTRY_BYTES
+                                 : 0u;
+    uint2 probe_hash = probe_hit ? geometry_offsets.Load2(probe_entry + RT_ENTRY_SHADER_HASH)
+                                 : uint2(0, 0);
+    uint probe_textures = probe_hit
+                              ? uint(geometry_offsets.Load(probe_entry + RT_ENTRY_ALBEDO) !=
+                                     RT_NO_TEXTURE)
+                              : 0u;
+    uint probe_slot = min(probe >> 26, RT_PROBE_SLOTS - 1);
+    mask.Store4(width * height * kMaskStride + cells * kRaySlots * RT_RAY_SLOT_BYTES +
+                    probe_slot * 16,
+                uint4(probe_hit ? hit_query.CommittedGeometryIndex() + 1 : 0u, probe_hash,
+                      (geometry >> 27) | (probe_textures << 8)));
+  }
   uint3 light_colors = 0;  // relit: the draw's sun and ambient colours as half floats
+  float3 emitted = 0.0;    // the pixel's own glow (a multiple of its albedo)
+  uint pixel_flags = ((geometry >> 27) & 1) << 1;
   if ((geometry >> 29) & 1) {
     lit = 1.0;
-    uint base = (geometry & 0x1FFFFFFFu) + hit_query.CommittedPrimitiveIndex() * 72;
-    bool see_through = (geometry >> 31) != 0;  // leaves: neither shadowed nor occluded here
+    uint base = (geometry & RT_OFFSET_MASK) +
+                hit_query.CommittedPrimitiveIndex() * RT_TRIANGLE_STRIDE;
+    // Leaves: neither shadowed nor occluded here. Relit ones (alpha-tested characters) are, since
+    // they get all of their light from here.
+    bool see_through = (geometry >> 31) != 0 && ((geometry >> 30) & 1) == 0;
     bool relit = ((geometry >> 30) & 1) != 0;  // lit only by ray tracing: smooth normals given
     float3x4 to_view = hit_query.CommittedObjectToWorld3x4();
     float3 v0 = mul(to_view, float4(asfloat(positions.Load3(base)), 1.0));
-    float3 v1 = mul(to_view, float4(asfloat(positions.Load3(base + 24)), 1.0));
-    float3 v2 = mul(to_view, float4(asfloat(positions.Load3(base + 48)), 1.0));
+    float3 v1 = mul(to_view, float4(asfloat(positions.Load3(base + RT_VERTEX_STRIDE)), 1.0));
+    float3 v2 = mul(to_view, float4(asfloat(positions.Load3(base + 2 * RT_VERTEX_STRIDE)), 1.0));
     float3 normal = normalize(cross(v1 - v0, v2 - v0));
     if (dot(normal, direction) > 0.0) {
       normal = -normal;  // the side the camera sees
@@ -97,14 +310,27 @@ void main(uint3 id : SV_DispatchThreadID) {
     float t_hit = hit_query.CommittedRayT();
     depth = t_hit;
     float3 hit_point = origin + direction * t_hit;
+    float2 hit_barycentrics = hit_query.CommittedTriangleBarycentrics();
+    // The draw's albedo and specular map here.
+    Material material = HitMaterial(hit_query.CommittedGeometryIndex(), base, hit_barycentrics,
+                                    v0, v1, v2, PixelFootprint(t_hit));
+    // Glowing parts stay bright in shadow, and light their surroundings through bounce light.
+    // Not on see-through cards (leaves: bright green, but not glowing). Characters are partly
+    // game-lit (Tree Rex's body, with his eyes, is a normal-mapped shader), so not relit only.
+    if (!see_through && material.has_albedo && emissive_strength > 0.0) {
+      float glow = Glow(material.albedo) * emissive_strength;
+      emitted = glow.xxx;
+      if (glow > 0.0) pixel_flags |= 1u;
+    }
     float3 surface = hit_point + normal * (bias + t_hit * 0.002);
     // Relit surfaces: the vertex normals (view space) interpolated, facing the camera's side.
     float3 smooth_normal = normal;
     if (relit) {
-      float2 b = hit_query.CommittedTriangleBarycentrics();
+      float2 b = hit_barycentrics;
       float3 weights = float3(1.0 - b.x - b.y, b.x, b.y);
-      float3 vn[3] = {asfloat(positions.Load3(base + 12)), asfloat(positions.Load3(base + 36)),
-                      asfloat(positions.Load3(base + 60))};
+      float3 vn[3] = {asfloat(positions.Load3(base + RT_VERTEX_NORMAL)),
+                      asfloat(positions.Load3(base + RT_VERTEX_STRIDE + RT_VERTEX_NORMAL)),
+                      asfloat(positions.Load3(base + 2 * RT_VERTEX_STRIDE + RT_VERTEX_NORMAL))};
       float3 vp[3] = {v0, v1, v2};
       float3 n = vn[0] * weights.x + vn[1] * weights.y + vn[2] * weights.z;
       if (dot(n, n) > 1e-8) {
@@ -165,6 +391,9 @@ void main(uint3 id : SV_DispatchThreadID) {
       float3 bitangent = cross(normal, tangent);
       float rotation = Noise(float2(id.xy) + 71.0) * 6.2831853;
       float jitter = Noise(float2(id.yx) + 89.0);
+      if (ray_pixel) {
+        for (uint k = 0; k < kRaySlots; ++k) StoreRay(ray_slots, k, 0.0, 0.0, 0);
+      }
       for (uint i = 0; i < gi_rays; ++i) {
         float u = (float(i) + jitter) / float(gi_rays);
         float phi = rotation + float(i) * 2.3999632;
@@ -179,20 +408,81 @@ void main(uint3 id : SV_DispatchThreadID) {
         gi_query.TraceRayInline(scene, 0, 0xFF, gi_ray);
         while (gi_query.Proceed()) {
         }
+        uint ray_kind = 3;
+        float3 ray_end = gi_ray.Origin + gi_ray.Direction * min(gi_distance, 3.0);
         if (gi_query.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
           float3 p = gi_ray.Origin + gi_ray.Direction * gi_query.CommittedRayT();
-          float4 clip = mul(float4(p, 1.0), clip_from_view);
-          if (clip.w > 0.0) {
-            float2 ndc = clip.xy / clip.w;
-            int2 pixel = int2(float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) *
-                              float2(width, height));
-            if (all(pixel >= 0) && all(pixel < int2(width, height))) {
-              bounce += scene_color.Load(pixel + color_offset, 0).rgb;
-            }
-          }
+          ray_kind = 2;
+          ray_end = p;
+          bool on_screen, known;
+          // Bounce light is blurry: textures at a coarse mip (the ray's spread at that distance).
+          float spread = PixelFootprint(t_hit) + gi_query.CommittedRayT() * 0.25;
+          bounce += HitRadiance(p, gi_ray.Direction, gi_query.CommittedGeometryIndex(),
+                                gi_query.CommittedPrimitiveIndex(),
+                                gi_query.CommittedTriangleBarycentrics(),
+                                gi_query.CommittedObjectToWorld3x4(), spread, on_screen, known);
+          if (on_screen) ray_kind = 1;
+        }
+        if (ray_pixel && i < kRaySlots && mul(float4(ray_end, 1.0), clip_from_view).w > 0.0) {
+          StoreRay(ray_slots, i, ToMaskPixel(gi_ray.Origin), ToMaskPixel(ray_end), ray_kind);
         }
       }
       bounce /= float(gi_rays);
+    }
+    // Reflection, one mirror ray through the normal: water and glass (mirror draws, bit 27: they
+    // sample the scene's copy), Fresnel (Schlick) for a non-metal (4 % facing the camera, all of
+    // it at grazing angles); and shiny parts by their specular map (metal bands, rings): its colour
+    // is F0, and only bright (polished) texels reflect, so painted wood and cloth stay matte.
+    // Times reflection_strength.
+    float shine = material.has_specular
+                      ? saturate((max(material.specular.r,
+                                      max(material.specular.g, material.specular.b)) - 0.55) / 0.3)
+                      : 0.0;
+    bool mirror_draw = ((geometry >> 27) & 1) != 0;
+    if (mirror_draw || shine > 0.0) {
+      float3 reflect_normal = relit ? smooth_normal : normal;
+      if (reflection_strength > 0.0) {
+        float cos_view = saturate(dot(-direction, reflect_normal));
+        float schlick = pow(1.0 - cos_view, 5.0);
+        float3 weight = mirror_draw
+                            ? lerp(0.04, 1.0, schlick).xxx
+                            : (material.specular + (1.0 - material.specular) * schlick) * shine;
+        weight = saturate(weight * reflection_strength);
+        float3 mirror = reflect(direction, reflect_normal);
+        if (dot(mirror, normal) <= 0.0) mirror = reflect(direction, normal);
+        RayDesc reflect_ray;
+        reflect_ray.Origin = surface;
+        reflect_ray.Direction = mirror;
+        reflect_ray.TMin = 0.0;
+        reflect_ray.TMax = max_distance;
+        RayQuery<RAY_FLAG_CULL_NON_OPAQUE> reflect_query;
+        reflect_query.TraceRayInline(scene, 0, 0xFF, reflect_ray);
+        while (reflect_query.Proceed()) {
+        }
+        float3 reflect_end = surface + mirror * 3.0;
+        uint reflect_kind = 3;
+        bool on_screen = false, known = false;
+        float3 reflected = 0.0;
+        if (reflect_query.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+          reflect_end = surface + mirror * reflect_query.CommittedRayT();
+          reflected = HitRadiance(reflect_end, mirror, reflect_query.CommittedGeometryIndex(),
+                                  reflect_query.CommittedPrimitiveIndex(),
+                                  reflect_query.CommittedTriangleBarycentrics(),
+                                  reflect_query.CommittedObjectToWorld3x4(),
+                                  PixelFootprint(t_hit + reflect_query.CommittedRayT()),
+                                  on_screen, known);
+          reflect_kind = on_screen ? 4 : 2;
+        }
+        // shortcut: a miss (the sky, drawn after the scene) or a hit with nothing known of its
+        // light (off screen, untextured) reflects nothing: the surface keeps its own light there.
+        float3 fresnel = known ? weight : 0.0;
+        reflect_weight = max(fresnel.r, max(fresnel.g, fresnel.b));
+        reflection = reflected * fresnel;
+        if (ray_pixel && mul(float4(reflect_end, 1.0), clip_from_view).w > 0.0) {
+          StoreRay(ray_slots, kRaySlots - 1, ToMaskPixel(surface), ToMaskPixel(reflect_end),
+                   reflect_kind);
+        }
+      }
     }
     // Faces turning edge-on to the light fade out of shadow, so low-poly facets near the
     // terminator don't shadow each other in jagged triangles.
@@ -229,15 +519,52 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     if (relit) {
       depth = -depth;  // marks it for the composite
-      uint entry = hit_query.CommittedGeometryIndex() * 32;
+      uint entry = hit_query.CommittedGeometryIndex() * RT_GEOMETRY_ENTRY_BYTES;
       float3 sun_color = asfloat(geometry_offsets.Load3(entry + 4));
+      // The sun's highlight, GGX with Smith visibility and Schlick Fresnel for a non-metal (4 %
+      // head-on), times what the traced sun ray sees. It adds light rather than multiplying the
+      // surface's colour: it goes with the reflection (the composite divides that by the albedo).
+      // shortcut: one roughness for every surface (the game keeps gloss in a texture the trace
+      // can't read); upgrade by sampling it.
+      float spec_flag = asfloat(geometry_offsets.Load(entry + RT_ENTRY_SPECULAR));
+      if ((spec_flag > 0.0 || material.has_specular) && specular_strength > 0.0 && sun > 0.0) {
+        const float roughness = 0.5;
+        float a2 = roughness * roughness * roughness * roughness;
+        float3 v = -direction;
+        float3 h = normalize(light_direction + v);
+        float n_h = saturate(dot(smooth_normal, h));
+        float n_v = max(dot(smooth_normal, v), 1e-3);
+        float d_term = n_h * n_h * (a2 - 1.0) + 1.0;
+        float distribution = a2 / (3.14159265 * d_term * d_term);
+        float k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
+        float visibility_term = 1.0 / ((sun * (1.0 - k) + k) * (n_v * (1.0 - k) + k) * 4.0);
+        // F0 from the specular map where there is one (metal bands tinted, wood dim), else 4 %.
+        float3 f0 = material.has_specular ? material.specular : 0.04.xxx;
+        float3 fresnel = f0 + (1.0 - f0) * pow(1.0 - saturate(dot(v, h)), 5.0);
+        float sun_seen = lit / sun;  // 1 lit, less in shadow
+        // Times 2 like the game's own lighting (its colours are half of the light).
+        reflection += 2.0 * sun_color * (distribution * visibility_term * fresnel * sun * sun_seen *
+                                         specular_strength);
+      }
       float3 ambient_color = asfloat(geometry_offsets.Load3(entry + 16));
       light_colors = uint3(f32tof16(sun_color.r) | (f32tof16(sun_color.g) << 16),
                            f32tof16(sun_color.b) | (f32tof16(ambient_color.r) << 16),
                            f32tof16(ambient_color.g) | (f32tof16(ambient_color.b) << 16));
     }
   }
-  uint address = (id.y * width + id.x) * 32;
+  uint address = (id.y * width + id.x) * kMaskStride;
+  if (geometry != 0u && !((geometry >> 29) & 1)) {
+    // An earlier composite this frame lit it: its values stay (for the debug views), flagged
+    // (the last word) so this composite leaves the pixel alone.
+    mask.Store(address + 28, 1u);
+    return;
+  }
   mask.Store4(address, uint4(asuint(lit), asuint(ambient), asuint(depth), PackColor(bounce)));
   mask.Store4(address + 16, uint4(light_colors, 0));
+  // The pixel's own albedo (relit: drawn with its lights removed), for the composite to turn the
+  // reflection into a multiplier of it.
+  float3 albedo = scene_color.Load(int2(id.xy) + color_offset, 0).rgb;
+  mask.Store4(address + 32,
+              uint4(PackColor(reflection) | (uint(saturate(reflect_weight) * 255.0 + 0.5) << 24),
+                    PackColor(albedo), PackColor(emitted * 0.5), pixel_flags));
 }

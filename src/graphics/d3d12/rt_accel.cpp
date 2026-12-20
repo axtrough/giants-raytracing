@@ -6,7 +6,12 @@
 
 #include <rex/logging.h>
 
+#include "../shaders/rt_layout.hlsli"
+
 namespace rex::graphics::d3d12 {
+
+static_assert(RtAccel::kVertexStride == RT_VERTEX_STRIDE);
+static_assert(RtAccel::kGeometryEntryBytes == RT_GEOMETRY_ENTRY_BYTES);
 
 namespace {
 
@@ -111,17 +116,24 @@ bool RtAccel::HasStreamOutSpace(uint32_t vertex_count) const {
 
 D3D12_STREAM_OUTPUT_BUFFER_VIEW RtAccel::AddStreamOutDraw(uint32_t vertex_count, bool see_through,
                                                           bool has_normal,
-                                                          const float light[6]) {
+                                                          const float light[7], bool mirror) {
   const D3D12_GPU_VIRTUAL_ADDRESS base = stream_out_->GetGPUVirtualAddress();
   D3D12_STREAM_OUTPUT_BUFFER_VIEW view;
   view.BufferLocation = base + used_bytes_;
   view.SizeInBytes = uint64_t(vertex_count) * kVertexStride;
   view.BufferFilledSizeLocation = base + kStreamOutBytes + uint64_t(draws_.size()) * 8;
-  Draw draw = {used_bytes_, vertex_count, see_through, has_normal, {}};
+  Draw draw = {used_bytes_, vertex_count, see_through, has_normal, {},
+               mirror,      RT_NO_TEXTURE, RT_NO_TEXTURE, 0};
   std::memcpy(draw.light, light, sizeof(draw.light));
   draws_.push_back(draw);
   used_bytes_ += Align(view.SizeInBytes, 16);
   return view;
+}
+
+void RtAccel::SetLastDrawTextures(uint32_t albedo, uint32_t specular_map) {
+  if (draws_.empty()) return;
+  draws_.back().albedo = albedo;
+  draws_.back().specular_map = specular_map;
 }
 
 std::unique_ptr<RtAccel::Job> RtAccel::TakeJob(uint64_t current_submission) {
@@ -212,7 +224,7 @@ bool RtAccel::BuildFrame(const float clip_from_view[16], DeferredCommandList& co
                D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
                D3D12_RESOURCE_FLAG_NONE) &&
        Reserve(job->offsets, job->offsets_size,
-               uint64_t(job->geometries.size()) * kGeometryEntryBytes,
+               uint64_t(kMaxDraws) * kGeometryEntryBytes,
                D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
                D3D12_RESOURCE_FLAG_NONE);
   uint32_t* offsets = nullptr;
@@ -223,9 +235,13 @@ bool RtAccel::BuildFrame(const float clip_from_view[16], DeferredCommandList& co
       uint32_t* entry = offsets + i * (kGeometryEntryBytes / 4);
       entry[0] = uint32_t(job->geometries[i].Triangles.VertexBuffer.StartAddress - base) |
                  (job->geometries[i].Flags == D3D12_RAYTRACING_GEOMETRY_FLAG_NONE ? 1u << 31 : 0u) |
-                 (job->has_normal[i] ? 1u << 30 : 0u) | (i >= fresh_from_ ? 1u << 29 : 0u);
+                 (job->has_normal[i] ? 1u << 30 : 0u) | (i >= fresh_from_ ? 1u << 29 : 0u) |
+                 (draws_[i].mirror ? 1u << 27 : 0u);
       std::memcpy(entry + 1, draws_[i].light, sizeof(draws_[i].light));
-      entry[7] = 0;
+      entry[RT_ENTRY_ALBEDO / 4] = draws_[i].albedo;
+      entry[RT_ENTRY_SPECULAR_MAP / 4] = draws_[i].specular_map;
+      entry[RT_ENTRY_SHADER_HASH / 4] = uint32_t(draws_[i].shader_hash);
+      entry[RT_ENTRY_SHADER_HASH / 4 + 1] = uint32_t(draws_[i].shader_hash >> 32);
     }
     job->offsets->Unmap(0, nullptr);
   }
