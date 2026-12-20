@@ -39,7 +39,7 @@ void main(uint3 id : SV_DispatchThreadID) {
   }
   uint mx = min(p.x * mask_width / size.x, mask_width - 1);
   uint my = min(p.y * mask_height / size.y, mask_height - 1);
-  uint4 raw = mask.Load4((my * mask_width + mx) * 16);
+  uint4 raw = mask.Load4((my * mask_width + mx) * 32);
   float value = asfloat(raw.x);
   float4 color = output[id.xy];
   if (view == 1) {

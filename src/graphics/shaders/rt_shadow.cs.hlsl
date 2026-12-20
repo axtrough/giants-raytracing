@@ -9,8 +9,10 @@
 
 RaytracingAccelerationStructure scene : register(t0);
 RWByteAddressBuffer mask : register(u0);  // float4 per pixel, row-major
-// RtAccel's stream output (host clip xyz, 12 bytes a vertex, a triangle list per geometry) and the
-// byte offset of each geometry in it: the hit triangle, for its normal.
+// RtAccel's stream output (host clip xyz, then the view-space normal xyz: 24 bytes a vertex, a
+// triangle list per geometry) and the byte offset of each geometry in it (bit 31: see-through,
+// bit 30: relit, its normals valid, bit 29: fresh), then its light colours (RtAccel's 32-byte
+// geometry entries): the hit triangle, for its normal.
 ByteAddressBuffer positions : register(t1);
 ByteAddressBuffer geometry_offsets : register(t2);
 
@@ -73,22 +75,55 @@ void main(uint3 id : SV_DispatchThreadID) {
   float ambient = 1.0;
   float depth = 0.0;
   float3 bounce = 0.0;
-  if (hit_query.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+  // Only surfaces drawn since the last composite (fresh, bit 29) are lit here: the rest were lit
+  // by an earlier composite this frame, and count as no surface (left as they are).
+  uint geometry = hit_query.CommittedStatus() == COMMITTED_TRIANGLE_HIT
+                      ? geometry_offsets.Load(hit_query.CommittedGeometryIndex() * 32)
+                      : 0u;
+  uint3 light_colors = 0;  // relit: the draw's sun and ambient colours as half floats
+  if ((geometry >> 29) & 1) {
     lit = 1.0;
-    uint geometry = geometry_offsets.Load(hit_query.CommittedGeometryIndex() * 4);
-    uint base = (geometry & 0x7FFFFFFFu) + hit_query.CommittedPrimitiveIndex() * 36;
+    uint base = (geometry & 0x1FFFFFFFu) + hit_query.CommittedPrimitiveIndex() * 72;
     bool see_through = (geometry >> 31) != 0;  // leaves: neither shadowed nor occluded here
+    bool relit = ((geometry >> 30) & 1) != 0;  // lit only by ray tracing: smooth normals given
     float3x4 to_view = hit_query.CommittedObjectToWorld3x4();
     float3 v0 = mul(to_view, float4(asfloat(positions.Load3(base)), 1.0));
-    float3 v1 = mul(to_view, float4(asfloat(positions.Load3(base + 12)), 1.0));
-    float3 v2 = mul(to_view, float4(asfloat(positions.Load3(base + 24)), 1.0));
+    float3 v1 = mul(to_view, float4(asfloat(positions.Load3(base + 24)), 1.0));
+    float3 v2 = mul(to_view, float4(asfloat(positions.Load3(base + 48)), 1.0));
     float3 normal = normalize(cross(v1 - v0, v2 - v0));
     if (dot(normal, direction) > 0.0) {
       normal = -normal;  // the side the camera sees
     }
     float t_hit = hit_query.CommittedRayT();
     depth = t_hit;
-    float3 surface = origin + direction * t_hit + normal * (bias + t_hit * 0.002);
+    float3 hit_point = origin + direction * t_hit;
+    float3 surface = hit_point + normal * (bias + t_hit * 0.002);
+    // Relit surfaces: the vertex normals (view space) interpolated, facing the camera's side.
+    float3 smooth_normal = normal;
+    if (relit) {
+      float2 b = hit_query.CommittedTriangleBarycentrics();
+      float3 weights = float3(1.0 - b.x - b.y, b.x, b.y);
+      float3 vn[3] = {asfloat(positions.Load3(base + 12)), asfloat(positions.Load3(base + 36)),
+                      asfloat(positions.Load3(base + 60))};
+      float3 vp[3] = {v0, v1, v2};
+      float3 n = vn[0] * weights.x + vn[1] * weights.y + vn[2] * weights.z;
+      if (dot(n, n) > 1e-8) {
+        smooth_normal = normalize(n);
+        if (dot(smooth_normal, normal) < 0.0) smooth_normal = -smooth_normal;
+        // Rays start on the smooth surface the shading describes, not the flat triangle under
+        // it (Hanika 2021, "Hacking the shadow terminator"): else at low sun the flat facets of
+        // smooth-shaded low-poly ground shadow each other in triangles.
+        float3 lifted = 0.0;
+        [unroll] for (uint k = 0; k < 3; ++k) {
+          float3 nk = dot(vn[k], vn[k]) > 1e-8 ? normalize(vn[k]) : normal;
+          if (dot(nk, normal) < 0.0) nk = -nk;
+          float3 offset = hit_point - vp[k];
+          offset -= min(dot(offset, nk), 0.0) * nk;
+          lifted += weights[k] * (vp[k] + offset);
+        }
+        surface = lifted + normal * (bias + t_hit * 0.002);
+      }
+    }
     // Ambient occlusion: cosine-weighted directions over the hemisphere, rotated per pixel.
     if (ao_rays && !see_through) {
       float3 tangent = normalize(abs(normal.y) < 0.99 ? cross(normal, float3(0.0, 1.0, 0.0))
@@ -162,6 +197,13 @@ void main(uint3 id : SV_DispatchThreadID) {
     // Faces turning edge-on to the light fade out of shadow, so low-poly facets near the
     // terminator don't shadow each other in jagged triangles.
     float facing = saturate(dot(normal, light_direction) * 4.0);
+    // Relit: lit = sun light reaching it (smooth N.L times visibility); faces turned away from
+    // the light geometrically are left unshadowed, their smooth N.L does the terminator.
+    float sun = relit ? saturate(dot(smooth_normal, light_direction)) : 1.0;
+    if (relit) {
+      lit = sun;
+      facing = sun > 0.0 ? facing : 0.0;
+    }
     if (!see_through && facing > 0.0) {
       RayDesc shadow;
       // Off the surface along its normal, more with distance (precision falls with it).
@@ -182,10 +224,20 @@ void main(uint3 id : SV_DispatchThreadID) {
       while (shadow_query.Proceed()) {
       }
       if (shadow_query.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
-        lit = 1.0 - facing;
+        lit = (relit ? sun : 1.0) * (1.0 - facing);  // edge-on faces fade out of shadow
       }
     }
+    if (relit) {
+      depth = -depth;  // marks it for the composite
+      uint entry = hit_query.CommittedGeometryIndex() * 32;
+      float3 sun_color = asfloat(geometry_offsets.Load3(entry + 4));
+      float3 ambient_color = asfloat(geometry_offsets.Load3(entry + 16));
+      light_colors = uint3(f32tof16(sun_color.r) | (f32tof16(sun_color.g) << 16),
+                           f32tof16(sun_color.b) | (f32tof16(ambient_color.r) << 16),
+                           f32tof16(ambient_color.g) | (f32tof16(ambient_color.b) << 16));
+    }
   }
-  mask.Store4((id.y * width + id.x) * 16,
-              uint4(asuint(lit), asuint(ambient), asuint(depth), PackColor(bounce)));
+  uint address = (id.y * width + id.x) * 32;
+  mask.Store4(address, uint4(asuint(lit), asuint(ambient), asuint(depth), PackColor(bounce)));
+  mask.Store4(address + 16, uint4(light_colors, 0));
 }

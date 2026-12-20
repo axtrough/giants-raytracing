@@ -25,6 +25,8 @@
 #include <rex/graphics/d3d12/command_processor.h>
 
 #include <string>
+#include <cstdlib>
+#include <regex>
 #include <unordered_map>
 #include <rex/graphics/d3d12/graphics_system.h>
 #include <rex/graphics/d3d12/shader.h>
@@ -77,6 +79,13 @@ REXCVAR_DEFINE_DOUBLE(rt_ao_strength, 0.6, "GPU/D3D12",
 REXCVAR_DEFINE_DOUBLE(rt_gi_strength, 0.5, "GPU/D3D12",
                       "How much ray traced bounce light (GI) adds: 0 off")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(rt_relight, true, "GPU/D3D12",
+                    "With rt_accel: take the game's own lights out of its lit shaders and light "
+                    "them only with ray tracing (sun with shadows, sky with occlusion, bounce)");
+
+REXCVAR_DEFINE_BOOL(rt_log_frames, false, "GPU/D3D12",
+                    "Log which interpolator each lit pixel shader's normal is in");
 
 REXCVAR_DEFINE_BOOL(rt_log_light_constants, false, "GPU/D3D12",
                     "Log the pixel constants of the first few scene shaders (finding lights)");
@@ -2073,13 +2082,43 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
         REXCVAR_SET(rt_accel, false);
       }
     }
-    // A frame without a composite still streamed out: clear that for the next one.
+    // The frame's stream output cleared for the next one (draws after its last composite are
+    // left unlit by ray tracing).
+    rt_leftover_draws_ = rt_accel_ && rt_accel_->has_fresh_draws() ? 1 : 0;
     if (rt_accel_ && rt_accel_->frame_draw_count() && BeginSubmission(true)) {
-      rt_accel_->BuildFrame(nullptr, deferred_command_list_, submission_current_,
-                            submission_completed_);
+      rt_accel_->EndFrame(deferred_command_list_, submission_current_);
     }
   }
+  if (rt_accel_) {
+    // Relighting needs every frame with relit draws composited: count the ones that weren't.
+    static uint32_t frames = 0, relit = 0, composited = 0, untraced = 0, uncomposited_draws = 0,
+                    skipped = 0, left_fresh = 0, no_sun = 0;
+    ++frames;
+    if (rt_has_light_colors_) {
+      ++relit;
+      if (rt_composited_) {
+        ++composited;
+        untraced += rt_composite_untraced_ ? 1 : 0;
+        skipped += rt_composite_skipped_ ? 1 : 0;
+        no_sun += rt_has_light_ ? 0 : 1;
+        left_fresh += rt_leftover_draws_;
+      } else {
+        uncomposited_draws += rt_scene_draws_;
+      }
+    }
+    if (frames % 300 == 0) {
+      REXLOG_INFO("RtRelight: last 300 frames: {} with relit draws, {} composited ({} without a "
+                  "trace, {} traced but not blended, {} with relit draws after the last, {} without a sun); the rest had "
+                  "{} scene draws in all",
+                  relit, composited, untraced, skipped, left_fresh, no_sun, uncomposited_draws);
+      relit = composited = untraced = uncomposited_draws = skipped = left_fresh = no_sun = 0;
+    }
+  }
+  rt_draws_since_copy_ = 0;
+  rt_composite_untraced_ = false;
+  rt_composite_skipped_ = false;
   rt_has_light_ = false;
+  rt_has_light_colors_ = false;
   rt_has_projection_ = false;
   rt_scene_draws_ = 0;
   rt_composited_ = false;
@@ -2573,11 +2612,10 @@ void D3D12CommandProcessor::RtCompositeShadows() {
       rt_has_projection_ && RtInvert4x4(rt_clip_from_view_, clip_to_view) &&
       rt_accel_->BuildFrame(rt_clip_from_view_, deferred_command_list_, submission_current_,
                             submission_completed_);
-  if (!traced && rt_accel_->frame_draw_count()) {
-    rt_accel_->BuildFrame(nullptr, deferred_command_list_, submission_current_,
-                          submission_completed_);
+  if (!traced) {
+    rt_composite_untraced_ = true;
+    return;
   }
-  if (!traced) return;
   // Bounce light reads the scene's colour so far: render target 0, multisampled, made readable
   // for the trace and put back. A null SRV (and no bounce light) without one.
   ui::d3d12::util::DescriptorCpuGpuHandlePair scene_color_view;
@@ -2632,6 +2670,7 @@ void D3D12CommandProcessor::RtCompositeShadows() {
        REXCVAR_GET(rt_gi_strength) <= 0.0) || !draw.valid || !(draw.bound_render_targets & 0b10) ||
       !rt_shadow_pass_->mask() ||
       render_target_cache_->GetPath() != RenderTargetCache::Path::kHostRenderTargets) {
+    rt_composite_skipped_ = true;
     return;
   }
   const DXGI_FORMAT color_format = render_target_cache_->GetColorDrawDXGIFormat(
@@ -2645,6 +2684,7 @@ void D3D12CommandProcessor::RtCompositeShadows() {
       color_format, depth_format, draw.sample_count, draw.sample_mask);
   const D3D12_VIEWPORT& viewport = rt_scene_viewport_;
   if (!pipeline || viewport.Width <= 0.0f || viewport.Height <= 0.0f) {
+    rt_composite_skipped_ = true;
     return;
   }
   // The last draw may have had another viewport or a small scissor: the scene's for this one.
@@ -2694,6 +2734,112 @@ void D3D12CommandProcessor::RtCompositeShadows() {
   }
 }
 
+
+int32_t D3D12CommandProcessor::RtNormalInterpolator(const D3D12Shader& pixel_shader,
+                                                    int32_t sun) {
+  // The interpolator the shader dots with the sun direction, read from its disassembly
+  // ("dp3 r10.x___, r4.zxyy, -c6.zxyy"): usable only if that register is still the raw input
+  // (nothing writes it before) and is dotted with the same swizzle. Normal-mapped shaders build
+  // their normal in the shader: -1, left to the game's lighting.
+  // shortcut: parses the disassembly text; upgrade to walking the ucode if its format changes.
+  static std::unordered_map<uint64_t, int32_t> cache;
+  const uint64_t key = pixel_shader.ucode_data_hash() ^ uint64_t(sun);
+  auto found = cache.find(key);
+  if (found != cache.end()) return found->second;
+  int32_t result = -1;
+  const std::string& text = pixel_shader.ucode_disassembly();
+  // Only the shaders with ambient = c3 + c4 + c5 summed on its own (the formula the constant
+  // override assumes): others (Giants' grass) scale c0-c2 by a texture and tint terms with c3-c5.
+  // c3 + c4 as one add, or per channel as the scalar unit's previous result (c4) plus c3.
+  static const std::regex ambient_sum(R"(add r\d+\.[xyzw_]+, c4\.[xyzw]+, c3\.)");
+  static const std::regex scalar_c4(R"(maxs r\d+\._, c4\.)");
+  static const std::regex scalar_sum(R"(adds_prev r\d+\.[xyzw_]+, c3\.)");
+  static const std::regex ambient_add(R"(add r\d+\.[xyzw_]+, r\d+\.[xyzw]+, c5\.)");
+  const bool summed = std::regex_search(text, ambient_sum) ||
+                      (std::regex_search(text, scalar_c4) && std::regex_search(text, scalar_sum));
+  if (!summed || !std::regex_search(text, ambient_add)) {
+    cache.emplace(key, -1);
+    return -1;
+  }
+  const std::string sun_operand = fmt::format(", -c{}.", sun);
+  size_t line_start = 0;
+  std::vector<std::string> before;
+  while (line_start < text.size()) {
+    size_t line_end = text.find('\n', line_start);
+    if (line_end == std::string::npos) line_end = text.size();
+    const std::string line = text.substr(line_start, line_end - line_start);
+    line_start = line_end + 1;
+    const size_t dp3 = line.find("dp3 r");
+    const size_t sun_at = line.find(sun_operand);
+    if (dp3 != std::string::npos && sun_at != std::string::npos) {
+      // "dp3 rD.mask, rN.swiz, -cS.swiz"
+      const size_t comma = line.find(", r", dp3);
+      if (comma == std::string::npos || comma > sun_at) break;
+      const size_t dot = line.find('.', comma + 3);
+      if (dot == std::string::npos || dot > sun_at) break;
+      const int32_t reg = std::atoi(line.c_str() + comma + 3);
+      const std::string swizzle = line.substr(dot + 1, 3);
+      if (line.compare(sun_at + sun_operand.size(), 3, swizzle) != 0) break;
+      // Written before: "op rN.mask," as an instruction's destination.
+      const std::string dest = fmt::format(" r{}.", reg);
+      bool written = false;
+      for (const std::string& earlier : before) {
+        size_t op = earlier.find_first_not_of(" \t+", earlier.find("*/") == std::string::npos
+                                                          ? 0
+                                                          : earlier.find("*/") + 2);
+        if (op == std::string::npos) continue;
+        size_t space = earlier.find(' ', op);
+        if (space != std::string::npos && earlier.compare(space, dest.size(), dest) == 0) {
+          written = true;
+          break;
+        }
+      }
+      if (!written && reg >= 0 && reg < 16) result = reg;
+      break;
+    }
+    before.push_back(line);
+  }
+  cache.emplace(key, result);
+  if (REXCVAR_GET(rt_log_frames)) {
+    REXLOG_INFO("RtRelight: pixel shader {:016X}, sun c{}: normal interpolator {}",
+                pixel_shader.ucode_data_hash(), sun, result);
+  }
+  return result;
+}
+
+int32_t D3D12CommandProcessor::RtLitSunRegister(const D3D12Shader* pixel_shader,
+                                                int32_t* normal_interpolator_out) const {
+  // Giants' lit pixel shaders (decoded 2026-12-20):
+  //   colour = 2 * (c0 * N.L0 + c1 * N.L1 + c2 * N.L2 + c3 + c4 + c5) * vertex colour * texture
+  //            + specular (colours c6-c8 when the directions are at c9-c11), then tint and fog;
+  // the three light directions at c6-c8 or c9-c11 (unit vectors, w = -0.0027).
+  if (!pixel_shader) return -1;
+  const Shader::ConstantRegisterMap& map = pixel_shader->constant_register_map();
+  auto used = [&](uint32_t i) { return (map.float_bitmap[i >> 6] >> (i & 63)) & 1; };
+  for (uint32_t i = 0; i < 6; ++i) {
+    if (!used(i)) return -1;
+  }
+  const RegisterFile& regs = *register_file_;
+  for (int32_t sun : {6, 9}) {
+    if (normal_interpolator_out) {
+      *normal_interpolator_out = RtNormalInterpolator(*pixel_shader, sun);
+      if (*normal_interpolator_out < 0) continue;
+    }
+    bool lights = true;
+    for (int32_t k = 0; k < 3 && lights; ++k) {
+      if (!used(uint32_t(sun + k))) {
+        lights = false;
+        break;
+      }
+      float v[4];
+      std::memcpy(v, &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + 4 * (256 + sun + k)], sizeof(v));
+      const float length = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+      lights = std::fabs(length - 1.0f) < 0.01f && v[3] < 0.0f && v[3] > -0.01f;
+    }
+    if (lights) return sun;
+  }
+  return -1;
+}
 
 void D3D12CommandProcessor::RtNoteSceneDraw(const D3D12Shader& vertex_shader,
                                             const D3D12Shader* pixel_shader) {
@@ -2911,7 +3057,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
       (rt_colorcontrol.alpha_test_enable &&
        rt_colorcontrol.alpha_func != xenos::CompareFunction::kAlways) ||
       rt_colorcontrol.alpha_to_mask_enable || (pixel_shader && pixel_shader->kills_pixels());
-  if (rt_accel_ && !rt_composited_ && normalized_depth_control.z_enable &&
+  if (rt_accel_ && normalized_depth_control.z_enable &&
       normalized_depth_control.z_write_enable && !memexport_used && (normalized_color_mask & 0b111) &&
       !primitive_processing_result.IsTessellated()) {
     const uint32_t n = primitive_processing_result.host_draw_vertex_count;
@@ -2930,7 +3076,21 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
       rt_stream_out_vertices = 0;
     }
   }
-  pipeline_cache_->SetNextRtStreamOut(rt_stream_out_vertices != 0);
+  // Relighting: a lit Giants shader whose vertex shader passes interpolator 3 (the view-space
+  // normal in those shaders) streams the normal too, and its lights are taken out below.
+  int32_t rt_normal_index = -1;
+  int32_t rt_sun_register = -1;
+  // Only once the frame's camera is known (from an earlier draw), so its composite can trace.
+  if (rt_stream_out_vertices && rt_has_projection_ && REXCVAR_GET(rt_relight)) {
+    int32_t normal_interpolator = -1;
+    rt_sun_register = RtLitSunRegister(pixel_shader, &normal_interpolator);
+    if (rt_sun_register >= 0 && ((interpolator_mask >> normal_interpolator) & 1)) {
+      // Xenia packs the used interpolators: interpolator i is TEXCOORD<used ones below i>.
+      rt_normal_index = int32_t(
+          rex::bit_count(interpolator_mask & ((uint32_t(1) << normal_interpolator) - 1)));
+    }
+  }
+  pipeline_cache_->SetNextRtStreamOut(rt_stream_out_vertices != 0, rt_normal_index);
   void* pipeline_handle;
   ID3D12RootSignature* root_signature;
   if (!pipeline_cache_->ConfigurePipeline(
@@ -2942,10 +3102,31 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   if (!pipeline_cache_->rt_stream_out_applied()) {
     rt_stream_out_vertices = 0;
   }
+  if (rt_relight_sun_register_ >= 0) {
+    cbuffer_binding_float_pixel_.up_to_date = false;  // the last draw's were overridden
+  }
+  rt_relight_sun_register_ = -1;
   if (rt_stream_out_vertices) {
-    const D3D12_STREAM_OUTPUT_BUFFER_VIEW view =
-        rt_accel_->AddStreamOutDraw(rt_stream_out_vertices, rt_cutout);
+    // This draw's own lights for its composite: light 0 (the sun) and the summed ambient. They
+    // differ between draws (some shaders' ambient is ten times the rest's).
+    float light[6] = {};
+    if (rt_normal_index >= 0) {
+      float c[6][4];
+      std::memcpy(c, &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + 4 * 256], sizeof(c));
+      for (int k = 0; k < 3; ++k) {
+        light[k] = c[0][k];
+        light[3 + k] = c[3][k] + c[4][k] + c[5][k];
+      }
+    }
+    const D3D12_STREAM_OUTPUT_BUFFER_VIEW view = rt_accel_->AddStreamOutDraw(
+        rt_stream_out_vertices, rt_cutout, rt_normal_index >= 0, light);
     deferred_command_list_.D3DSOSetTarget(&view);
+    if (rt_normal_index >= 0) {
+      rt_relight_sun_register_ = rt_sun_register;
+      rt_has_light_colors_ = true;
+      // Overridden constants differ from the last upload either way.
+      cbuffer_binding_float_pixel_.up_to_date = false;
+    }
   }
   if (REXCVAR_GET(async_shader_compilation) &&
       pipeline_cache_->GetD3D12PipelineByHandle(pipeline_handle) == nullptr) {
@@ -3090,6 +3271,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
     if (normalized_depth_control.z_enable && normalized_depth_control.z_write_enable &&
         (rt_previous_draw_.bound_render_targets & 0b10)) {
       ++rt_scene_draws_;
+      ++rt_draws_since_copy_;
     }
   }
 
@@ -3524,12 +3706,15 @@ bool D3D12CommandProcessor::IssueCopy() {
   }
   // The scene pass ends with its resolve (the copy out of EDRAM the game then post-processes):
   // the shadows go in just before it, while the last scene draw's render targets are still bound.
-  // shortcut: the first resolve after 50 depth-writing draws, which fits Giants' frame (its shadow
-  // map and post passes don't write depth); other games need a better cue.
-  if (rt_accel_ && !rt_composited_ && rt_scene_draws_ >= 50) {
+  // Giants resolves more than once with scene draws before (a main pass, then foliage and
+  // effects; early in a level the main pass is split too): every resolve with draws streamed since
+  // the last composite gets one, with the whole frame's geometry so far casting shadows and only
+  // the pixels of those fresh draws lit, so each pixel is lit once however the frame is split.
+  if (rt_accel_ && rt_accel_->has_fresh_draws()) {
     rt_composited_ = true;
     RtCompositeShadows();
   }
+  rt_draws_since_copy_ = 0;
   ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(d3d12_readback_resolve));
   if (readback_mode == ReadbackResolveMode::kDisabled) {
     uint32_t written_address, written_length;
@@ -5065,6 +5250,19 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
             rex::graphics::ApplyPixelConstantOverrides(
                 pixel_hash, (i << 6) + float_constant_index,
                 reinterpret_cast<float*>(float_constants));
+          }
+          if (rt_relight_sun_register_ >= 0 && i == 0) {
+            // Relit: no light colours (c0-c2) or specular (c6-c8 before directions at c9), and
+            // ambient 0.5 (doubled to 1 by the shader), so it writes the surface's own colour.
+            float* c = reinterpret_cast<float*>(float_constants);
+            const uint32_t r = float_constant_index;
+            if (r < 3 || (rt_relight_sun_register_ == 9 && r >= 6 && r < 9)) {
+              c[0] = c[1] = c[2] = 0.0f;
+            } else if (r == 3) {
+              c[0] = c[1] = c[2] = 0.5f;
+            } else if (r == 4 || r == 5) {
+              c[0] = c[1] = c[2] = 0.0f;
+            }
           }
           float_constants += 4 * sizeof(float);
         }

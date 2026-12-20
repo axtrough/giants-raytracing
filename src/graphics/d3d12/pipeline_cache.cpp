@@ -1365,6 +1365,11 @@ bool PipelineCache::GetCurrentStateDescription(
       description_out.primitive_topology_type_or_tessellation_mode ==
           uint32_t(PipelinePrimitiveTopologyType::kTriangle);
   rt_stream_out_applied_ = description_out.rt_stream_out;
+  description_out.rt_stream_out_normal =
+      description_out.rt_stream_out && rt_stream_out_normal_index_ >= 0 &&
+      rt_stream_out_normal_index_ < 16;
+  description_out.rt_stream_out_normal_index =
+      description_out.rt_stream_out_normal ? uint32_t(rt_stream_out_normal_index_) : 0;
   GeometryShaderKey geometry_shader_key;
   runtime_description_out.geometry_shader =
       GetGeometryShaderKey(
@@ -2920,11 +2925,17 @@ ID3D12PipelineState* PipelineCache::CreateD3D12Pipeline(
            : float(std::max(render_target_cache_.draw_resolution_scale_x(),
                             render_target_cache_.draw_resolution_scale_y())));
   state_desc.RasterizerState.DepthClipEnable = description.depth_clip ? TRUE : FALSE;
-  static const D3D12_SO_DECLARATION_ENTRY kRtStreamOutEntry = {0, "SV_Position", 0, 0, 3, 0};
-  static const UINT kRtStreamOutStride = 12;
+  // Position, then the normal's TEXCOORD or a gap (a null semantic name skips components).
+  D3D12_SO_DECLARATION_ENTRY rt_stream_out_entries[2] = {{0, "SV_Position", 0, 0, 3, 0},
+                                                         {0, nullptr, 0, 0, 3, 0}};
+  if (description.rt_stream_out_normal) {
+    rt_stream_out_entries[1].SemanticName = "TEXCOORD";
+    rt_stream_out_entries[1].SemanticIndex = description.rt_stream_out_normal_index;
+  }
+  static const UINT kRtStreamOutStride = 24;
   if (description.rt_stream_out) {
-    state_desc.StreamOutput.pSODeclaration = &kRtStreamOutEntry;
-    state_desc.StreamOutput.NumEntries = 1;
+    state_desc.StreamOutput.pSODeclaration = rt_stream_out_entries;
+    state_desc.StreamOutput.NumEntries = 2;
     state_desc.StreamOutput.pBufferStrides = &kRtStreamOutStride;
     state_desc.StreamOutput.NumStrides = 1;
     state_desc.StreamOutput.RasterizedStream = 0;

@@ -843,6 +843,16 @@ class D3D12CommandProcessor : public CommandProcessor {
   // vectors), once found; cleared in IssueSwap.
   bool rt_has_light_ = false;
   float rt_light_toward_[3] = {};
+  // Relighting (rt_relight): the register of light 0's direction in a lit Giants pixel shader
+  // (6 or 9), or -1 if the shader isn't one.
+  // normal_interpolator_out: the interpolator holding the normal, -1 if none usable.
+  int32_t RtLitSunRegister(const D3D12Shader* pixel_shader,
+                           int32_t* normal_interpolator_out = nullptr) const;
+  static int32_t RtNormalInterpolator(const D3D12Shader& pixel_shader, int32_t sun);
+  // This draw's pixel constants get the lights removed (light 0's direction register), or -1.
+  int32_t rt_relight_sun_register_ = -1;
+  bool rt_has_light_colors_ = false;  // this frame had relit draws (stats)
+  bool rt_composite_untraced_ = false;  // this frame's composite had no structure to trace
   bool rt_has_projection_ = false;
   float rt_clip_from_view_[16] = {};
 
@@ -860,6 +870,11 @@ class D3D12CommandProcessor : public CommandProcessor {
     D3D12_VIEWPORT viewport = {};
   } rt_previous_draw_;
   uint32_t rt_scene_draws_ = 0;
+  // Depth-writing scene draws since the last resolve: 50 or more make that resolve the end of a
+  // scene tile, traced and composited.
+  uint32_t rt_draws_since_copy_ = 0;
+  uint32_t rt_leftover_draws_ = 0;      // relit draws after the frame's last composite (stats)
+  bool rt_composite_skipped_ = false;  // traced, but not blended in (stats)
   // The last streamed-out draw's viewport: the scene's, which the mask covers.
   D3D12_VIEWPORT rt_scene_viewport_ = {};
   bool rt_composited_ = false;

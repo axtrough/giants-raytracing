@@ -106,46 +106,25 @@ bool RtAccel::Reserve(Microsoft::WRL::ComPtr<ID3D12Resource>& buffer, uint64_t& 
 
 bool RtAccel::HasStreamOutSpace(uint32_t vertex_count) const {
   return vertex_count && draws_.size() < kMaxDraws &&
-         used_bytes_ + Align(uint64_t(vertex_count) * 12, 16) <= kStreamOutBytes;
+         used_bytes_ + Align(uint64_t(vertex_count) * kVertexStride, 16) <= kStreamOutBytes;
 }
 
-D3D12_STREAM_OUTPUT_BUFFER_VIEW RtAccel::AddStreamOutDraw(uint32_t vertex_count, bool see_through) {
+D3D12_STREAM_OUTPUT_BUFFER_VIEW RtAccel::AddStreamOutDraw(uint32_t vertex_count, bool see_through,
+                                                          bool has_normal,
+                                                          const float light[6]) {
   const D3D12_GPU_VIRTUAL_ADDRESS base = stream_out_->GetGPUVirtualAddress();
   D3D12_STREAM_OUTPUT_BUFFER_VIEW view;
   view.BufferLocation = base + used_bytes_;
-  view.SizeInBytes = uint64_t(vertex_count) * 12;
+  view.SizeInBytes = uint64_t(vertex_count) * kVertexStride;
   view.BufferFilledSizeLocation = base + kStreamOutBytes + uint64_t(draws_.size()) * 8;
-  draws_.push_back({used_bytes_, vertex_count, see_through});
+  Draw draw = {used_bytes_, vertex_count, see_through, has_normal, {}};
+  std::memcpy(draw.light, light, sizeof(draw.light));
+  draws_.push_back(draw);
   used_bytes_ += Align(view.SizeInBytes, 16);
   return view;
 }
 
-bool RtAccel::BuildFrame(const float clip_from_view[16], DeferredCommandList& commands,
-                         uint64_t current_submission, uint64_t completed_submission) {
-  while (!jobs_.empty() && jobs_.front()->submission <= completed_submission) {
-    free_jobs_.push_back(std::move(jobs_.front()));
-    jobs_.pop_front();
-  }
-  tlas_address_ = 0;
-  geometry_offsets_address_ = 0;
-  last_vertex_count_ = 0;
-  if (draws_.empty()) {
-    return false;
-  }
-
-  // host = view * A + b (row vectors), so view = (host - b) * A^-1. The instance transform is
-  // that, as DXR's 3x4 acting on column vectors.
-  // Null: only clear this frame's stream output.
-  float a[3][3] = {}, a_inv[3][3] = {}, b[3] = {};
-  bool invertible = false;
-  if (clip_from_view) {
-    for (int i = 0; i < 3; ++i) {
-      for (int j = 0; j < 3; ++j) a[i][j] = clip_from_view[i * 4 + j];
-      b[i] = clip_from_view[12 + i];
-    }
-    invertible = Invert3x3(a, a_inv);
-  }
-
+std::unique_ptr<RtAccel::Job> RtAccel::TakeJob(uint64_t current_submission) {
   std::unique_ptr<Job> job;
   if (!free_jobs_.empty()) {
     job = std::move(free_jobs_.back());
@@ -158,6 +137,33 @@ bool RtAccel::BuildFrame(const float clip_from_view[16], DeferredCommandList& co
   job->used_bytes = used_bytes_;
   job->draw_count = uint32_t(draws_.size());
   job->geometries.clear();
+  job->has_normal.clear();
+  return job;
+}
+
+bool RtAccel::BuildFrame(const float clip_from_view[16], DeferredCommandList& commands,
+                         uint64_t current_submission, uint64_t completed_submission) {
+  while (!jobs_.empty() && jobs_.front()->submission <= completed_submission) {
+    free_jobs_.push_back(std::move(jobs_.front()));
+    jobs_.pop_front();
+  }
+  tlas_address_ = 0;
+  geometry_offsets_address_ = 0;
+  last_vertex_count_ = 0;
+  if (draws_.empty() || !clip_from_view) {
+    return false;
+  }
+
+  // host = view * A + b (row vectors), so view = (host - b) * A^-1. The instance transform is
+  // that, as DXR's 3x4 acting on column vectors.
+  float a[3][3] = {}, a_inv[3][3] = {}, b[3] = {};
+  for (int i = 0; i < 3; ++i) {
+    for (int j = 0; j < 3; ++j) a[i][j] = clip_from_view[i * 4 + j];
+    b[i] = clip_from_view[12 + i];
+  }
+  const bool invertible = Invert3x3(a, a_inv);
+
+  std::unique_ptr<Job> job = TakeJob(current_submission);
   const D3D12_GPU_VIRTUAL_ADDRESS base = stream_out_->GetGPUVirtualAddress();
   for (const Draw& draw : draws_) {
     D3D12_RAYTRACING_GEOMETRY_DESC geometry = {};
@@ -168,12 +174,11 @@ bool RtAccel::BuildFrame(const float clip_from_view[16], DeferredCommandList& co
     geometry.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
     geometry.Triangles.VertexCount = draw.vertex_count / 3 * 3;
     geometry.Triangles.VertexBuffer.StartAddress = base + draw.offset_bytes;
-    geometry.Triangles.VertexBuffer.StrideInBytes = 12;
+    geometry.Triangles.VertexBuffer.StrideInBytes = kVertexStride;
     job->geometries.push_back(geometry);
+    job->has_normal.push_back(draw.has_normal);
     last_vertex_count_ += draw.vertex_count;
   }
-  draws_.clear();
-  used_bytes_ = 0;
 
   bool ok = invertible;
   D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS blas_inputs = {};
@@ -206,15 +211,21 @@ bool RtAccel::BuildFrame(const float clip_from_view[16], DeferredCommandList& co
        Reserve(job->instances, job->instances_size, sizeof(D3D12_RAYTRACING_INSTANCE_DESC),
                D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
                D3D12_RESOURCE_FLAG_NONE) &&
-       Reserve(job->offsets, job->offsets_size, uint64_t(job->geometries.size()) * 4,
+       Reserve(job->offsets, job->offsets_size,
+               uint64_t(job->geometries.size()) * kGeometryEntryBytes,
                D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
                D3D12_RESOURCE_FLAG_NONE);
   uint32_t* offsets = nullptr;
   ok = ok && SUCCEEDED(job->offsets->Map(0, nullptr, reinterpret_cast<void**>(&offsets)));
   if (ok) {
+    // One geometry per draw, in order.
     for (size_t i = 0; i < job->geometries.size(); ++i) {
-      offsets[i] = uint32_t(job->geometries[i].Triangles.VertexBuffer.StartAddress - base) |
-                   (job->geometries[i].Flags == D3D12_RAYTRACING_GEOMETRY_FLAG_NONE ? 1u << 31 : 0u);
+      uint32_t* entry = offsets + i * (kGeometryEntryBytes / 4);
+      entry[0] = uint32_t(job->geometries[i].Triangles.VertexBuffer.StartAddress - base) |
+                 (job->geometries[i].Flags == D3D12_RAYTRACING_GEOMETRY_FLAG_NONE ? 1u << 31 : 0u) |
+                 (job->has_normal[i] ? 1u << 30 : 0u) | (i >= fresh_from_ ? 1u << 29 : 0u);
+      std::memcpy(entry + 1, draws_[i].light, sizeof(draws_[i].light));
+      entry[7] = 0;
     }
     job->offsets->Unmap(0, nullptr);
   }
@@ -235,10 +246,11 @@ bool RtAccel::BuildFrame(const float clip_from_view[16], DeferredCommandList& co
     job->geometries.clear();
   }
   commands.D3DCallback(&RtAccel::RecordJob, job.get());
-  unfinished_job_ = job.get();
+  resume_pending_ = true;
   if (ok) {
     tlas_address_ = job->tlas->GetGPUVirtualAddress();
     geometry_offsets_address_ = job->offsets->GetGPUVirtualAddress();
+    fresh_from_ = draws_.size();
   }
   jobs_.push_back(std::move(job));
   if (!ok) {
@@ -248,10 +260,29 @@ bool RtAccel::BuildFrame(const float clip_from_view[16], DeferredCommandList& co
 }
 
 void RtAccel::FinishFrame(DeferredCommandList& commands) {
-  if (unfinished_job_) {
-    commands.D3DCallback(&RtAccel::RecordClear, unfinished_job_);
-    unfinished_job_ = nullptr;
+  if (resume_pending_) {
+    commands.D3DCallback(&RtAccel::RecordResume, this);
+    resume_pending_ = false;
   }
+}
+
+void RtAccel::EndFrame(DeferredCommandList& commands, uint64_t current_submission) {
+  FinishFrame(commands);
+  if (!draws_.empty()) {
+    std::unique_ptr<Job> job = TakeJob(current_submission);
+    commands.D3DCallback(&RtAccel::RecordClear, job.get());
+    jobs_.push_back(std::move(job));
+  }
+  draws_.clear();
+  used_bytes_ = 0;
+  fresh_from_ = 0;
+}
+
+void RtAccel::RecordResume(ID3D12GraphicsCommandList* command_list, void* context) {
+  RtAccel& accel = *static_cast<RtAccel*>(context);
+  auto barrier = Transition(accel.stream_out_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_STREAM_OUT);
+  command_list->ResourceBarrier(1, &barrier);
 }
 
 void RtAccel::RecordJob(ID3D12GraphicsCommandList* command_list, void* context) {
@@ -298,7 +329,8 @@ void RtAccel::RecordClear(ID3D12GraphicsCommandList* command_list, void* context
   RtAccel& accel = *job.accel;
   ID3D12Resource* stream_out = accel.stream_out_.Get();
   // Ready for the next frame: the used vertices and counters back to zero, then STREAM_OUT.
-  auto barrier = Transition(stream_out, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+  // (EndFrame gave it back to STREAM_OUT first.)
+  auto barrier = Transition(stream_out, D3D12_RESOURCE_STATE_STREAM_OUT,
                             D3D12_RESOURCE_STATE_COPY_DEST);
   command_list->ResourceBarrier(1, &barrier);
   command_list->CopyBufferRegion(stream_out, 0, accel.zeros_.Get(), 0, job.used_bytes);

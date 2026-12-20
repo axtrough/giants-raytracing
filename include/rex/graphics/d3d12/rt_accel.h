@@ -24,6 +24,8 @@ class RtAccel {
  public:
   static constexpr uint64_t kStreamOutBytes = uint64_t(64) << 20;
   static constexpr uint32_t kMaxDraws = 4096;
+  // A stream output vertex: host clip xyz, then the view-space normal xyz (unused without one).
+  static constexpr uint32_t kVertexStride = 24;
 
   // False when the device has no DXR tier 1.0.
   bool Initialize(ID3D12Device* device, D3D12_RAYTRACING_TIER tier);
@@ -33,27 +35,42 @@ class RtAccel {
   bool HasStreamOutSpace(uint32_t vertex_count) const;
   // see_through: cut-out or blended (leaves): built non-opaque, so shadow and occlusion rays skip
   // it (RAY_FLAG_CULL_NON_OPAQUE), and flagged in bit 31 of its geometry offset for camera rays.
-  D3D12_STREAM_OUTPUT_BUFFER_VIEW AddStreamOutDraw(uint32_t vertex_count, bool see_through);
+  // has_normal: its vertices carry a normal, and its pixels are relit (bit 30) with `light`, the
+  // draw's own sun colour (rgb) and summed ambient (rgb).
+  D3D12_STREAM_OUTPUT_BUFFER_VIEW AddStreamOutDraw(uint32_t vertex_count, bool see_through,
+                                                   bool has_normal, const float light[6]);
   uint32_t frame_draw_count() const { return uint32_t(draws_.size()); }
+  // Draws streamed since the last build (BuildFrame): what the next composite has to light.
+  bool has_fresh_draws() const { return fresh_from_ < draws_.size(); }
 
-  // Records the builds from this frame's stream output into `commands` and starts the next
-  // frame's. `clip_from_view`: row-vector 4x4, host clip = (view xyz, 1) * M; null only clears
-  // the frame's stream output. False when nothing was built (tlas_address() is then 0).
+  // Records a build of all of this frame's stream output so far into `commands`; the draws added
+  // since the previous build are fresh (bit 29 of their geometry offset). A frame can be built
+  // several times (Giants resolves its scene more than once): each composite lights the pixels of
+  // its fresh draws, with all of the frame's geometry casting shadows. `clip_from_view`:
+  // row-vector 4x4, host clip = (view xyz, 1) * M. False when nothing was built (tlas_address()
+  // is then 0).
+  // shortcut: one projection for the whole frame (the latest build's); a game that changes it
+  // between resolves would get its earlier geometry misplaced.
   bool BuildFrame(const float clip_from_view[16], DeferredCommandList& commands,
                   uint64_t current_submission, uint64_t completed_submission);
 
-  // After the passes that read this frame's structure and stream output: records clearing the
-  // stream output for the next frame.
+  // After the passes that read a build: records giving the stream output back to the draws.
   void FinishFrame(DeferredCommandList& commands);
+
+  // At the end of the frame: records clearing its stream output for the next one.
+  void EndFrame(DeferredCommandList& commands, uint64_t current_submission);
 
   // The latest top-level structure, valid until its submission completes.
   D3D12_GPU_VIRTUAL_ADDRESS tlas_address() const { return tlas_address_; }
-  // For reading a hit's triangle (its normal), until FinishFrame: the stream output (12-byte
-  // host clip positions, a triangle list per geometry) and the byte offset of each geometry's
+  // For reading a hit's triangle (its normal), until FinishFrame: the stream output
+  // (kVertexStride-byte vertices, a triangle list per geometry) and the byte offset of each geometry's
   // vertices in it, one uint32 per geometry index.
   D3D12_GPU_VIRTUAL_ADDRESS stream_out_address() const {
     return stream_out_->GetGPUVirtualAddress();
   }
+  // Per geometry, 32 bytes: uint byte offset in the stream output | flags (bit 31 see-through,
+  // 30 relit, 29 fresh), float3 sun colour, float3 ambient colour, padding.
+  static constexpr uint32_t kGeometryEntryBytes = 32;
   D3D12_GPU_VIRTUAL_ADDRESS geometry_offsets_address() const { return geometry_offsets_address_; }
   uint64_t last_vertex_count() const { return last_vertex_count_; }
 
@@ -62,11 +79,14 @@ class RtAccel {
     uint64_t offset_bytes;
     uint32_t vertex_count;
     bool see_through;
+    bool has_normal;
+    float light[6];  // relit: the draw's own sun colour and summed ambient
   };
   struct Job {
     RtAccel* accel;
     uint64_t submission;
     std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> geometries;
+    std::vector<bool> has_normal;
     uint64_t used_bytes;
     uint32_t draw_count;
     Microsoft::WRL::ComPtr<ID3D12Resource> blas, blas_scratch, instances, tlas, tlas_scratch,
@@ -77,6 +97,8 @@ class RtAccel {
 
   static void RecordJob(ID3D12GraphicsCommandList* command_list, void* context);
   static void RecordClear(ID3D12GraphicsCommandList* command_list, void* context);
+  static void RecordResume(ID3D12GraphicsCommandList* command_list, void* context);
+  std::unique_ptr<Job> TakeJob(uint64_t current_submission);
   Microsoft::WRL::ComPtr<ID3D12Resource> CreateBuffer(uint64_t size, D3D12_HEAP_TYPE heap,
                                                       D3D12_RESOURCE_STATES state,
                                                       D3D12_RESOURCE_FLAGS flags);
@@ -98,7 +120,8 @@ class RtAccel {
   D3D12_GPU_VIRTUAL_ADDRESS tlas_address_ = 0;
   D3D12_GPU_VIRTUAL_ADDRESS geometry_offsets_address_ = 0;
   uint64_t last_vertex_count_ = 0;
-  Job* unfinished_job_ = nullptr;  // built, its clear not recorded yet
+  size_t fresh_from_ = 0;           // draws_ from here on haven't been built yet
+  bool resume_pending_ = false;     // built, the stream output not given back to the draws yet
 };
 
 }  // namespace rex::graphics::d3d12

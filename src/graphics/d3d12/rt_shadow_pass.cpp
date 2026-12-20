@@ -207,7 +207,7 @@ void RtShadowPass::Dispatch(DeferredCommandList& commands, D3D12_GPU_VIRTUAL_ADD
         const float* values = static_cast<const float*>(mapped);
         size_t lit = 0, shadow = 0, empty = 0;
         for (size_t i = 0; i < count; ++i) {
-          (values[i * 4] > 0.75f ? lit : values[i * 4] < 0.25f ? shadow : empty)++;
+          (values[i * 8] > 0.75f ? lit : values[i * 8] < 0.25f ? shadow : empty)++;
         }
         done.readback->Unmap(0, nullptr);
         REXLOG_INFO("RtShadowPass: mask {}x{}: {:.1f}% lit, {:.1f}% shadowed, {:.1f}% no surface, "
@@ -242,12 +242,14 @@ void RtShadowPass::Dispatch(DeferredCommandList& commands, D3D12_GPU_VIRTUAL_ADD
   job->geometry_offsets = geometry_offsets;
   job->scene_color = scene_color;
 
-  if (!mask_ || mask_width_ != width || mask_height_ != height) {
+  // Grown only: Giants draws its scene in two tiles of different sizes, each traced in turn.
+  const uint64_t mask_bytes = uint64_t(width) * height * 32;  // see rt_shadow.cs.hlsl
+  if (!mask_ || mask_bytes > mask_->GetDesc().Width) {
     D3D12_HEAP_PROPERTIES heap = {};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC desc = {};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = uint64_t(width) * height * sizeof(float) * 4;
+    desc.Width = mask_bytes;
     desc.Height = 1;
     desc.DepthOrArraySize = 1;
     desc.MipLevels = 1;
@@ -261,9 +263,9 @@ void RtShadowPass::Dispatch(DeferredCommandList& commands, D3D12_GPU_VIRTUAL_ADD
       return;
     }
     mask_ = mask;
-    mask_width_ = width;
-    mask_height_ = height;
   }
+  mask_width_ = width;
+  mask_height_ = height;
   job->mask = mask_;  // keeps the buffer alive while the commands run, if it is replaced meanwhile
 
   float light[3] = {0.3f, 1.0f, 0.2f};
@@ -308,6 +310,11 @@ void RtShadowPass::Dispatch(DeferredCommandList& commands, D3D12_GPU_VIRTUAL_ADD
 
 void RtShadowPass::Record(ID3D12GraphicsCommandList* command_list, void* context) {
   const Job& job = *static_cast<const Job*>(context);
+  // The last composite (a previous tile's) read the mask: done before it's written again.
+  D3D12_RESOURCE_BARRIER before = {};
+  before.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  before.UAV.pResource = job.mask.Get();
+  command_list->ResourceBarrier(1, &before);
   command_list->SetComputeRootSignature(job.pass->root_signature_.Get());
   command_list->SetPipelineState(job.pass->pipeline_.Get());
   command_list->SetComputeRoot32BitConstants(0, sizeof(Constants) / 4, &job.constants, 0);

@@ -2,7 +2,9 @@
 // light. Drawn with blending dest * output.rgb + dest * output.a (bounce light tinted by the
 // surface, plus shadow and occlusion) into the scene's render target at the end of the scene
 // pass, before the HUD.
-RWByteAddressBuffer mask : register(u0);  // RtShadowPass: float4 (shadow, ambient, depth, packed bounce colour)
+// RtShadowPass, 32 bytes a pixel: float4 (shadow, ambient, depth, packed bounce colour), then for
+// relit pixels their draw's sun and ambient colours as six half floats.
+RWByteAddressBuffer mask : register(u0);
 
 cbuffer Constants : register(b0) {
   float2 viewport_origin;  // the scene draws' viewport, render target pixels
@@ -20,18 +22,18 @@ float3 UnpackColor(uint c) {
 
 float3 Load(int2 p) {
   p = clamp(p, int2(0, 0), int2(mask_width - 1, mask_height - 1));
-  return asfloat(mask.Load3((p.y * mask_width + p.x) * 16));
+  return asfloat(mask.Load3((p.y * mask_width + p.x) * 32));
 }
 
 float3 LoadBounce(int2 p) {
   p = clamp(p, int2(0, 0), int2(mask_width - 1, mask_height - 1));
-  return UnpackColor(mask.Load((p.y * mask_width + p.x) * 16 + 12));
+  return UnpackColor(mask.Load((p.y * mask_width + p.x) * 32 + 12));
 }
 
 // Neighbours count only at a depth close to this pixel's, so the blur stops at object edges
 // instead of haloing them. Pixels with no surface (depth 0) match only each other.
 float DepthWeight(float depth, float center) {
-  return abs(depth - center) <= max(center, 1.0) * 0.05 ? 1.0 : 0.0;
+  return abs(depth - center) <= max(abs(center), 1.0) * 0.05 ? 1.0 : 0.0;  // relit: negative
 }
 
 float4 main(float4 position : SV_Position) : SV_Target {
@@ -44,7 +46,8 @@ float4 main(float4 position : SV_Position) : SV_Target {
     [unroll] for (int x = -2; x <= 2; ++x) {
       float3 value = Load(p + int2(x, y));
       float w = DepthWeight(value.z, center);
-      shadow += w * (value.x == 0.5 ? 0.0 : 1.0 - value.x);  // 0.5 exactly: no surface
+      // 0.5 exactly: no surface (relit pixels, depth < 0, store sun light there instead).
+      shadow += w * (center >= 0.0 && value.x == 0.5 ? 0.0 : 1.0 - value.x);
       shadow_weight += w;
       bounce += w * LoadBounce(p + int2(x, y));
     }
@@ -71,6 +74,24 @@ float4 main(float4 position : SV_Position) : SV_Target {
     }
   }
   ambient = ambient_weight > 0.0 ? ambient / ambient_weight : 1.0;
+  if (center < 0.0) {
+    // Relit (the game wrote the surface's own colour): all of its light from here, in the game's
+    // formula, 2 * (sun * N.L + ambient), with the sun shadowed, the ambient occluded and bounce
+    // light (what the bounce rays saw, lit by the game's lights) added. dest * (rgb + a) can
+    // reach 2: the scalar part goes in alpha.
+    float sun = 1.0 - shadow;  // the blurred sun light reaching it
+    // This pixel's own draw's lights (each draw has its own: one frame's can differ tenfold).
+    int2 q = clamp(p, int2(0, 0), int2(mask_width - 1, mask_height - 1));
+    uint3 packed = mask.Load3((q.y * mask_width + q.x) * 32 + 16);
+    float3 sun_color = float3(f16tof32(packed.x), f16tof32(packed.x >> 16), f16tof32(packed.y));
+    float3 ambient_color =
+        float3(f16tof32(packed.y >> 16), f16tof32(packed.z), f16tof32(packed.z >> 16));
+    float3 total = 2.0 * (sun_color * sun +
+                          ambient_color * (1.0 - ao_strength * (1.0 - ambient)) +
+                          gi_strength * bounce * (sun_color + ambient_color));
+    float a = saturate(min(total.r, min(total.g, total.b)));
+    return float4(saturate(total - a), a);
+  }
   float light = (1.0 - strength * shadow) * (1.0 - ao_strength * (1.0 - ambient));
   // Bounce light fills only where direct light is missing (shadow, occlusion): the game's own
   // ambient term already lights open surfaces, and adding it there too washes the scene out.
