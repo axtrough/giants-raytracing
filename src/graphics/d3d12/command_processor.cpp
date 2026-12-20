@@ -3271,11 +3271,18 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   texture_cache_->RequestTextures(used_texture_mask);
   if (rt_stream_out_vertices && pixel_shader && bindless_resources_used_ && rt_uv_index >= 0) {
     // The streamed draw's materials, by Giants' slots: albedo in fetch constant 0, specular map in
-    // 6 (every lit shader of the game), both 2D at interpolator 0. Bindless indices stay valid
-    // for the frame's trace.
-    uint32_t rt_textures[2] = {RT_NO_TEXTURE, RT_NO_TEXTURE};
+    // 6, normal map in 4 (every lit shader of the game), all 2D at interpolator 0. Bindless
+    // indices stay valid for the frame's trace.
+    uint32_t rt_textures[3] = {RT_NO_TEXTURE, RT_NO_TEXTURE, RT_NO_TEXTURE};
+    // Terrain and water blend layers in fetch constants 1, 8 and 10 (Giants' blend family).
+    bool rt_layered = false;
     for (const D3D12Shader::TextureBinding& binding : pixel_shader->GetTextureBindingsAfterTranslation()) {
-      const int slot = binding.fetch_constant == 0 ? 0 : binding.fetch_constant == 6 ? 1 : -1;
+      rt_layered |= binding.fetch_constant == 1 || binding.fetch_constant == 8 ||
+                    binding.fetch_constant == 10;
+      const int slot = binding.fetch_constant == 0   ? 0
+                       : binding.fetch_constant == 6 ? 1
+                       : binding.fetch_constant == 4 ? 2
+                                                     : -1;
       if (slot < 0 || binding.dimension != xenos::FetchOpDimension::k2D || binding.is_signed) {
         continue;
       }
@@ -3285,7 +3292,24 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
         rt_textures[slot] = index;
       }
     }
-    rt_accel_->SetLastDrawTextures(rt_textures[0], rt_textures[1]);
+    rt_accel_->SetLastDrawTextures(rt_textures[0], rt_textures[1], rt_textures[2], rt_layered);
+    if (REXCVAR_GET(rt_log_frames)) {
+      // Which of the draw's texture bindings the trace takes (finding materials missed).
+      static std::vector<uint64_t> logged;
+      const uint64_t hash = pixel_shader->ucode_data_hash();
+      if (logged.size() < 200 && std::find(logged.begin(), logged.end(), hash) == logged.end()) {
+        logged.push_back(hash);
+        std::string text;
+        for (const D3D12Shader::TextureBinding& binding :
+             pixel_shader->GetTextureBindingsAfterTranslation()) {
+          text += fmt::format(" tf{}:dim{}{}={}", binding.fetch_constant, int(binding.dimension),
+                              binding.is_signed ? "s" : "",
+                              texture_cache_->GetActiveTextureBindlessSRVIndex(binding));
+        }
+        REXLOG_INFO("RtTextures: ps {:016X} albedo {} specular {} bindings{}", hash,
+                    int64_t(int32_t(rt_textures[0])), int64_t(int32_t(rt_textures[1])), text);
+      }
+    }
   }
 
   // Bind the pipeline after configuring it and doing everything that may bind

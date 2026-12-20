@@ -97,7 +97,24 @@ struct Material {
   float3 specular;
   bool has_albedo;
   bool has_specular;
+  // Normal map: the tangent-space normal, and the triangle's tangent frame (view space, from
+  // its positions and texture coordinates: not yet orthogonal to the shading normal).
+  bool has_normal_map;
+  float3 tangent_normal;
+  float3 tangent;
+  float3 bitangent;
 };
+
+// The shading normal with the normal map's detail on it (n: the surface's smooth or flat normal).
+float3 MappedNormal(Material m, float3 n) {
+  if (!m.has_normal_map) return n;
+  float3 t = m.tangent - n * dot(n, m.tangent);
+  float3 b = m.bitangent - n * dot(n, m.bitangent);
+  if (dot(t, t) < 1e-12 || dot(b, b) < 1e-12) return n;
+  float3 mapped = normalize(t) * m.tangent_normal.x + normalize(b) * m.tangent_normal.y +
+                  n * m.tangent_normal.z;
+  return dot(mapped, mapped) > 1e-8 ? normalize(mapped) : n;
+}
 
 Material HitMaterial(uint geometry_index, uint base, float2 barycentrics, float3 v0, float3 v1,
                      float3 v2, float footprint) {
@@ -106,8 +123,14 @@ Material HitMaterial(uint geometry_index, uint base, float2 barycentrics, float3
   m.specular = 0.0;
   m.has_albedo = false;
   m.has_specular = false;
-  uint2 maps = geometry_offsets.Load2(geometry_index * RT_GEOMETRY_ENTRY_BYTES + RT_ENTRY_ALBEDO);
-  if (maps.x == RT_NO_TEXTURE && maps.y == RT_NO_TEXTURE) return m;
+  m.has_normal_map = false;
+  m.tangent_normal = float3(0.0, 0.0, 1.0);
+  m.tangent = 0.0;
+  m.bitangent = 0.0;
+  uint entry = geometry_index * RT_GEOMETRY_ENTRY_BYTES;
+  uint2 maps = geometry_offsets.Load2(entry + RT_ENTRY_ALBEDO);
+  uint normal_map = geometry_offsets.Load(entry + RT_ENTRY_NORMAL_MAP);
+  if (maps.x == RT_NO_TEXTURE && maps.y == RT_NO_TEXTURE && normal_map == RT_NO_TEXTURE) return m;
   float2 uv0 = asfloat(positions.Load2(base + RT_VERTEX_UV));
   float2 uv1 = asfloat(positions.Load2(base + RT_VERTEX_STRIDE + RT_VERTEX_UV));
   float2 uv2 = asfloat(positions.Load2(base + 2 * RT_VERTEX_STRIDE + RT_VERTEX_UV));
@@ -133,6 +156,22 @@ Material HitMaterial(uint geometry_index, uint base, float2 barycentrics, float3
     float lod = log2(max(uv_per_world * footprint * float(max(tw, th)), 1e-6));
     m.specular = map.SampleLevel(linear_sampler, float3(uv, 0.0), max(lod, 0.0)).rgb;
     m.has_specular = true;
+  }
+  float det = duv1.x * duv2.y - duv1.y * duv2.x;
+  if (normal_map != RT_NO_TEXTURE && abs(det) > 1e-12) {
+    Texture2DArray<float4> map = textures[NonUniformResourceIndex(normal_map)];
+    uint tw, th, layers, levels;
+    map.GetDimensions(0, tw, th, layers, levels);
+    float lod = log2(max(uv_per_world * footprint * float(max(tw, th)), 1e-6));
+    // Two channels, as the game reads it (.yw): x in alpha, y in green, z rebuilt.
+    float4 texel = map.SampleLevel(linear_sampler, float3(uv, 0.0), max(lod, 0.0));
+    float2 xy = float2(texel.a, texel.g) * 2.0 - 1.0;
+    m.tangent_normal = float3(xy, sqrt(saturate(1.0 - dot(xy, xy))));
+    float3 e1 = v1 - v0, e2 = v2 - v0;
+    float inv = 1.0 / det;
+    m.tangent = (e1 * duv2.y - e2 * duv1.y) * inv;
+    m.bitangent = (e2 * duv1.x - e1 * duv2.x) * inv;
+    m.has_normal_map = true;
   }
   return m;
 }
@@ -195,7 +234,7 @@ float3 HitRadiance(float3 p, float3 ray_direction, uint geometry_index, uint pri
   float3 v2 = mul(to_view, float4(asfloat(positions.Load3(base + 2 * RT_VERTEX_STRIDE)), 1.0));
   Material material = HitMaterial(geometry_index, base, barycentrics, v0, v1, v2, footprint);
   // Glowing parts give light of their own, whatever lights them (not see-through cards).
-  float glow = material.has_albedo && (flags >> 31) == 0
+  float glow = material.has_albedo && (flags >> 31) == 0 && ((flags >> 28) & 1) == 0
                    ? Glow(material.albedo) * emissive_strength * 2.0
                    : 0.0;
   // Lit by the game itself, or by an earlier composite this frame: its colour on screen as is.
@@ -278,10 +317,10 @@ void main(uint3 id : SV_DispatchThreadID) {
                                  : 0u;
     uint2 probe_hash = probe_hit ? geometry_offsets.Load2(probe_entry + RT_ENTRY_SHADER_HASH)
                                  : uint2(0, 0);
-    uint probe_textures = probe_hit
-                              ? uint(geometry_offsets.Load(probe_entry + RT_ENTRY_ALBEDO) !=
-                                     RT_NO_TEXTURE)
-                              : 0u;
+    uint2 probe_maps = probe_hit ? geometry_offsets.Load2(probe_entry + RT_ENTRY_ALBEDO)
+                                 : uint2(RT_NO_TEXTURE, RT_NO_TEXTURE);
+    uint probe_textures = uint(probe_maps.x != RT_NO_TEXTURE) |
+                          (uint(probe_maps.y != RT_NO_TEXTURE) << 1);
     uint probe_slot = min(probe >> 26, RT_PROBE_SLOTS - 1);
     mask.Store4(width * height * kMaskStride + cells * kRaySlots * RT_RAY_SLOT_BYTES +
                     probe_slot * 16,
@@ -290,6 +329,7 @@ void main(uint3 id : SV_DispatchThreadID) {
   }
   uint3 light_colors = 0;  // relit: the draw's sun and ambient colours as half floats
   float3 emitted = 0.0;    // the pixel's own glow (a multiple of its albedo)
+  uint4 gbuffer = 0;       // the draw's own material here (RT_MASK_GBUFFER)
   uint pixel_flags = ((geometry >> 27) & 1) << 1;
   if ((geometry >> 29) & 1) {
     lit = 1.0;
@@ -315,9 +355,10 @@ void main(uint3 id : SV_DispatchThreadID) {
     Material material = HitMaterial(hit_query.CommittedGeometryIndex(), base, hit_barycentrics,
                                     v0, v1, v2, PixelFootprint(t_hit));
     // Glowing parts stay bright in shadow, and light their surroundings through bounce light.
-    // Not on see-through cards (leaves: bright green, but not glowing). Characters are partly
-    // game-lit (Tree Rex's body, with his eyes, is a normal-mapped shader), so not relit only.
-    if (!see_through && material.has_albedo && emissive_strength > 0.0) {
+    // Not on terrain and water blends (bit 28: bright blue water, sunlit moss) nor see-through
+    // cards (leaves).
+    if (!see_through && ((geometry >> 28) & 1) == 0 && material.has_albedo &&
+        emissive_strength > 0.0) {
       float glow = Glow(material.albedo) * emissive_strength;
       emitted = glow.xxx;
       if (glow > 0.0) pixel_flags |= 1u;
@@ -350,6 +391,11 @@ void main(uint3 id : SV_DispatchThreadID) {
         surface = lifted + normal * (bias + t_hit * 0.002);
       }
     }
+    // The G-buffer: texture albedo, the normal-mapped shading normal, specular colour and glow.
+    float3 shading_normal = MappedNormal(material, smooth_normal);
+    gbuffer = uint4(PackColor(material.albedo), PackColor(shading_normal * 0.5 + 0.5),
+                    PackColor(material.specular) | (uint(saturate(emitted.x) * 255.0 + 0.5) << 24),
+                    0u);
     // Ambient occlusion: cosine-weighted directions over the hemisphere, rotated per pixel.
     if (ao_rays && !see_through) {
       float3 tangent = normalize(abs(normal.y) < 0.99 ? cross(normal, float3(0.0, 1.0, 0.0))
@@ -430,8 +476,8 @@ void main(uint3 id : SV_DispatchThreadID) {
       bounce /= float(gi_rays);
     }
     // Reflection, one mirror ray through the normal: water and glass (mirror draws, bit 27: they
-    // sample the scene's copy), Fresnel (Schlick) for a non-metal (4 % facing the camera, all of
-    // it at grazing angles); and shiny parts by their specular map (metal bands, rings): its colour
+    // sample the scene's copy), Fresnel (Schlick) from 20 % facing the camera (real glass is 4 %,
+    // too faint to read in a cartoon scene) to all of it at grazing angles; and shiny parts by their specular map (metal bands, rings): its colour
     // is F0, and only bright (polished) texels reflect, so painted wood and cloth stay matte.
     // Times reflection_strength.
     float shine = material.has_specular
@@ -445,7 +491,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         float cos_view = saturate(dot(-direction, reflect_normal));
         float schlick = pow(1.0 - cos_view, 5.0);
         float3 weight = mirror_draw
-                            ? lerp(0.04, 1.0, schlick).xxx
+                            ? lerp(0.2, 1.0, schlick).xxx
                             : (material.specular + (1.0 - material.specular) * schlick) * shine;
         weight = saturate(weight * reflection_strength);
         float3 mirror = reflect(direction, reflect_normal);
@@ -567,4 +613,5 @@ void main(uint3 id : SV_DispatchThreadID) {
   mask.Store4(address + 32,
               uint4(PackColor(reflection) | (uint(saturate(reflect_weight) * 255.0 + 0.5) << 24),
                     PackColor(albedo), PackColor(emitted * 0.5), pixel_flags));
+  mask.Store4(address + RT_MASK_GBUFFER, gbuffer);
 }

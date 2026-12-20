@@ -123,17 +123,20 @@ D3D12_STREAM_OUTPUT_BUFFER_VIEW RtAccel::AddStreamOutDraw(uint32_t vertex_count,
   view.SizeInBytes = uint64_t(vertex_count) * kVertexStride;
   view.BufferFilledSizeLocation = base + kStreamOutBytes + uint64_t(draws_.size()) * 8;
   Draw draw = {used_bytes_, vertex_count, see_through, has_normal, {},
-               mirror,      RT_NO_TEXTURE, RT_NO_TEXTURE, 0};
+               mirror,      RT_NO_TEXTURE, RT_NO_TEXTURE, RT_NO_TEXTURE, 0, false};
   std::memcpy(draw.light, light, sizeof(draw.light));
   draws_.push_back(draw);
   used_bytes_ += Align(view.SizeInBytes, 16);
   return view;
 }
 
-void RtAccel::SetLastDrawTextures(uint32_t albedo, uint32_t specular_map) {
+void RtAccel::SetLastDrawTextures(uint32_t albedo, uint32_t specular_map, uint32_t normal_map,
+                                  bool layered) {
   if (draws_.empty()) return;
   draws_.back().albedo = albedo;
   draws_.back().specular_map = specular_map;
+  draws_.back().normal_map = normal_map;
+  draws_.back().layered = layered;
 }
 
 std::unique_ptr<RtAccel::Job> RtAccel::TakeJob(uint64_t current_submission) {
@@ -236,12 +239,14 @@ bool RtAccel::BuildFrame(const float clip_from_view[16], DeferredCommandList& co
       entry[0] = uint32_t(job->geometries[i].Triangles.VertexBuffer.StartAddress - base) |
                  (job->geometries[i].Flags == D3D12_RAYTRACING_GEOMETRY_FLAG_NONE ? 1u << 31 : 0u) |
                  (job->has_normal[i] ? 1u << 30 : 0u) | (i >= fresh_from_ ? 1u << 29 : 0u) |
-                 (draws_[i].mirror ? 1u << 27 : 0u);
+                 (draws_[i].layered ? 1u << 28 : 0u) | (draws_[i].mirror ? 1u << 27 : 0u);
       std::memcpy(entry + 1, draws_[i].light, sizeof(draws_[i].light));
       entry[RT_ENTRY_ALBEDO / 4] = draws_[i].albedo;
       entry[RT_ENTRY_SPECULAR_MAP / 4] = draws_[i].specular_map;
       entry[RT_ENTRY_SHADER_HASH / 4] = uint32_t(draws_[i].shader_hash);
       entry[RT_ENTRY_SHADER_HASH / 4 + 1] = uint32_t(draws_[i].shader_hash >> 32);
+      entry[RT_ENTRY_NORMAL_MAP / 4] = draws_[i].normal_map;
+      entry[13] = entry[14] = entry[15] = 0;
     }
     job->offsets->Unmap(0, nullptr);
   }

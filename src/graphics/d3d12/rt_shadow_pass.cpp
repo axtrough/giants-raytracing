@@ -262,12 +262,12 @@ void RtShadowPass::Dispatch(DeferredCommandList& commands, D3D12_GPU_VIRTUAL_ADD
                         sizeof(probed));
             if (!probed[0]) continue;
             // Flags: bits 0-4 the entry's bits 27-31 (mirror, -, fresh, relit, see-through),
-            // bit 8 has an albedo texture.
+            // bit 8 has an albedo texture, bit 9 a specular map.
             REXLOG_INFO("RtProbe: pixel {} {} pass {} sees geometry {}, ps {:016X}, relit {} "
-                        "albedo {}",
+                        "albedo {} specular {}",
                         done.constants.probe & 0x1FFF, (done.constants.probe >> 13) & 0x1FFF,
                         slot, probed[0] - 1, uint64_t(probed[1]) | (uint64_t(probed[2]) << 32),
-                        (probed[3] >> 3) & 1, (probed[3] >> 8) & 1);
+                        (probed[3] >> 3) & 1, (probed[3] >> 8) & 1, (probed[3] >> 9) & 1);
           }
         }
         done.readback->Unmap(0, nullptr);

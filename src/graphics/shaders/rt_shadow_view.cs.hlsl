@@ -14,7 +14,8 @@ cbuffer Constants : register(b0) {
   uint mode;  // 1: colour-coded mask, 2: darken the shadowed pixels, 3: bounce light (GI),
               // 4: ambient occlusion, 5: hit depth, 6: all four in quadrants,
               // 7: bounce light and reflection rays of a pixel grid as lines, 8: reflections,
-              // 9: glowing parts (magenta) and mirrors (cyan), 10: glow
+              // 9: glowing parts (magenta) and mirrors (cyan), 10: glow,
+              // 11: material albedo, 12: shading normal (normal-mapped), 13: specular colour
 };
 
 // rt_shadow.cs.hlsl's debug rays, after the mask's pixels.
@@ -100,6 +101,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (flags & 2) color.rgb = lerp(color.rgb, float3(0.0, 1.0, 1.0), 0.7);
   } else if (view == 10) {
     color.rgb = UnpackColor(mask.Load(address + 40)) * 2.0;
+  } else if (view >= 11 && view <= 13) {
+    color.rgb = UnpackColor(mask.Load(address + RT_MASK_GBUFFER + (view - 11) * 4));
   } else if (view == 8) {
     // Reflections: what each pixel reflects, already weighted (black: none).
     uint packed = mask.Load(address + 32);

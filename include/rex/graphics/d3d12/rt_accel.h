@@ -45,8 +45,10 @@ class RtAccel {
                                                    bool has_normal, const float light[7],
                                                    bool mirror);
   // The last added draw's textures, once known (after its texture request): bindless SRV
-  // indices of its albedo and specular map, RT_NO_TEXTURE for none.
-  void SetLastDrawTextures(uint32_t albedo, uint32_t specular_map);
+  // indices of its albedo, specular map and normal map, RT_NO_TEXTURE for none; layered: its
+  // shader blends terrain or water layers (bit 28).
+  void SetLastDrawTextures(uint32_t albedo, uint32_t specular_map, uint32_t normal_map,
+                           bool layered);
   // The last added draw's pixel shader hash, for rt_probe.
   void SetLastDrawShader(uint64_t hash) {
     if (!draws_.empty()) draws_.back().shader_hash = hash;
@@ -81,7 +83,7 @@ class RtAccel {
     return stream_out_->GetGPUVirtualAddress();
   }
   // Per geometry: RT_GEOMETRY_ENTRY_BYTES (rt_layout.hlsli has the fields).
-  static constexpr uint32_t kGeometryEntryBytes = 48;
+  static constexpr uint32_t kGeometryEntryBytes = 64;
   D3D12_GPU_VIRTUAL_ADDRESS geometry_offsets_address() const { return geometry_offsets_address_; }
   uint64_t last_vertex_count() const { return last_vertex_count_; }
 
@@ -95,7 +97,9 @@ class RtAccel {
     bool mirror;
     uint32_t albedo;        // bindless SRV index, RT_NO_TEXTURE none
     uint32_t specular_map;
+    uint32_t normal_map;
     uint64_t shader_hash;
+    bool layered;
   };
   struct Job {
     RtAccel* accel;
