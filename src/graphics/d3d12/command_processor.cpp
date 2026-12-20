@@ -49,6 +49,9 @@ REXCVAR_DECLARE(bool, present_use_actual_aspect);
 // Defined in ui/window.cpp.
 REXCVAR_DECLARE(std::string, resolution);
 REXCVAR_DECLARE(std::string, rt_probe);
+REXCVAR_DECLARE(bool, rt_pbr);
+REXCVAR_DECLARE(std::string, rt_pbr_sun);
+REXCVAR_DECLARE(std::string, rt_pbr_sky);
 // Defined in d3d12/pipeline_cache.cpp.
 REXCVAR_DECLARE(bool, d3d12_await_pipelines_at_submission_end);
 
@@ -2681,7 +2684,7 @@ void D3D12CommandProcessor::RtCompositeShadows() {
   const RtPreviousDraw& draw = rt_previous_draw_;
   // shortcut: host render targets (RTV path) only; the ROV path has no render target to blend into.
   // Relit draws lost their own lights: they always need the composite, whatever the strengths.
-  if ((!REXCVAR_GET(rt_relight) && strength <= 0.0f && REXCVAR_GET(rt_ao_strength) <= 0.0 &&
+  if ((!REXCVAR_GET(rt_relight) && !REXCVAR_GET(rt_pbr) && strength <= 0.0f && REXCVAR_GET(rt_ao_strength) <= 0.0 &&
        REXCVAR_GET(rt_gi_strength) <= 0.0) || !draw.valid || !(draw.bound_render_targets & 0b10) ||
       !rt_shadow_pass_->mask() ||
       render_target_cache_->GetPath() != RenderTargetCache::Path::kHostRenderTargets) {
@@ -2695,8 +2698,9 @@ void D3D12CommandProcessor::RtCompositeShadows() {
           ? D3D12RenderTargetCache::GetDepthDSVDXGIFormat(
                 xenos::DepthRenderTargetFormat(draw.formats[0]))
           : DXGI_FORMAT_UNKNOWN;
+  const bool pbr = REXCVAR_GET(rt_pbr);
   ID3D12PipelineState* pipeline = rt_shadow_pass_->GetCompositePipeline(
-      color_format, depth_format, draw.sample_count, draw.sample_mask);
+      color_format, depth_format, draw.sample_count, draw.sample_mask, pbr);
   const D3D12_VIEWPORT& viewport = rt_scene_viewport_;
   if (!pipeline || viewport.Width <= 0.0f || viewport.Height <= 0.0f) {
     rt_composite_skipped_ = true;
@@ -2719,13 +2723,23 @@ void D3D12CommandProcessor::RtCompositeShadows() {
     float strength;
     float ao_strength;
     float gi_strength;
+    uint32_t pbr;
+    float pbr_sun[3];
+    float pbr_sky[3];
   } constants = {{viewport.TopLeftX, viewport.TopLeftY},
                  {viewport.Width, viewport.Height},
                  rt_shadow_pass_->mask_width(),
                  rt_shadow_pass_->mask_height(),
                  std::clamp(strength, 0.0f, 1.0f),
                  std::clamp(float(REXCVAR_GET(rt_ao_strength)), 0.0f, 1.0f),
-                 std::clamp(float(REXCVAR_GET(rt_gi_strength)), 0.0f, 4.0f)};
+                 std::clamp(float(REXCVAR_GET(rt_gi_strength)), 0.0f, 4.0f),
+                 pbr,
+                 {0.5f, 0.5f, 0.5f},
+                 {0.3f, 0.3f, 0.3f}};
+  std::sscanf(REXCVAR_GET(rt_pbr_sun).c_str(), "%f %f %f", &constants.pbr_sun[0],
+              &constants.pbr_sun[1], &constants.pbr_sun[2]);
+  std::sscanf(REXCVAR_GET(rt_pbr_sky).c_str(), "%f %f %f", &constants.pbr_sky[0],
+              &constants.pbr_sky[1], &constants.pbr_sky[2]);
   SetExternalGraphicsRootSignature(rt_shadow_pass_->composite_root_signature());
   deferred_command_list_.D3DSetGraphicsRoot32BitConstants(0, sizeof(constants) / sizeof(uint32_t),
                                                           &constants, 0);

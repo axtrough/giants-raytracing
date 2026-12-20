@@ -61,8 +61,10 @@ class RtShadowPass {
   ID3D12RootSignature* composite_root_signature() const {
     return composite_root_signature_.Get();
   }
+  // replace: no blending, the composite writes the pixel's whole colour (rt_pbr).
   ID3D12PipelineState* GetCompositePipeline(DXGI_FORMAT color_format, DXGI_FORMAT depth_format,
-                                            uint32_t sample_count, uint32_t sample_mask);
+                                            uint32_t sample_count, uint32_t sample_mask,
+                                            bool replace);
 
  private:
   struct Constants {
@@ -84,6 +86,7 @@ class RtShadowPass {
     // down; 0xFFFFFFFF none.
     uint32_t probe;
     float specular_strength;
+    float pbr_sun[3];  // rt_pbr: the sun's colour for every surface (half of its light, as the game)
   };
   // D3D12 allows 64 root signature DWORDs: these constants, 4 root views (2 each), 2 tables.
   static_assert(sizeof(Constants) / 4 + 4 * 2 + 2 <= 64, "rt_shadow root signature too big");
@@ -112,6 +115,7 @@ class RtShadowPass {
     DXGI_FORMAT depth_format;
     uint32_t sample_count;
     uint32_t sample_mask;
+    bool replace;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;  // null: creation failed
   };
   std::vector<CompositePipeline> composite_pipelines_;

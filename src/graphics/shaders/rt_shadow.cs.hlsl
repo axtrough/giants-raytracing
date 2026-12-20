@@ -32,11 +32,12 @@ cbuffer Constants : register(b0) {
   float reflection_strength;  // water and glass reflection; 0: no reflection rays
   float emissive_strength;    // light from glowing (unlit) things; 0: none
   row_major float4x4 clip_from_view;  // the inverse of clip_to_view
-  uint gi_rays;       // 0: no bounce light
+  uint gi_rays;       // bounce light rays (0: none) | 1 << 16 in PBR mode (rt_pbr)
   float gi_distance;
   int2 color_offset;  // the scene viewport's origin in scene_color
   uint probe;         // rt_probe pixel, x | y << 13 | pass << 26; 0xFFFFFFFF none
-  float specular_strength;  // sun highlights; 0 none
+  float specular_strength;
+  float pbr_sun_r, pbr_sun_g, pbr_sun_b;  // rt_pbr's sun colour  // sun highlights; 0 none
 };
 
 // The game's own lit frame so far: bounce light takes its colour where a bounce ray lands on
@@ -94,6 +95,7 @@ void StoreRay(uint slot_base, uint i, float2 start, float2 end, uint kind) {
 // covers there).
 struct Material {
   float3 albedo;
+  float alpha;  // the albedo's alpha: cut-out cards are see-through below 0.5
   float3 specular;
   bool has_albedo;
   bool has_specular;
@@ -120,6 +122,7 @@ Material HitMaterial(uint geometry_index, uint base, float2 barycentrics, float3
                      float3 v2, float footprint) {
   Material m;
   m.albedo = 0.0;
+  m.alpha = 1.0;
   m.specular = 0.0;
   m.has_albedo = false;
   m.has_specular = false;
@@ -146,7 +149,9 @@ Material HitMaterial(uint geometry_index, uint base, float2 barycentrics, float3
     uint tw, th, layers, levels;
     map.GetDimensions(0, tw, th, layers, levels);
     float lod = log2(max(uv_per_world * footprint * float(max(tw, th)), 1e-6));
-    m.albedo = map.SampleLevel(linear_sampler, float3(uv, 0.0), max(lod, 0.0)).rgb;
+    float4 texel = map.SampleLevel(linear_sampler, float3(uv, 0.0), max(lod, 0.0));
+    m.albedo = texel.rgb;
+    m.alpha = texel.a;
     m.has_albedo = true;
   }
   if (maps.y != RT_NO_TEXTURE) {
@@ -272,6 +277,8 @@ void main(uint3 id : SV_DispatchThreadID) {
   if (id.x >= width || id.y >= height) {
     return;
   }
+  uint gi_ray_count = gi_rays & 0xFFFFu;
+  bool pbr = (gi_rays >> 16) != 0;
   float2 ndc = (float2(id.xy) + 0.5) / float2(width, height) * float2(2.0, -2.0) + float2(-1.0, 1.0);
   // The pixel's ray from the near to the far plane: exact for any projection.
   float3 origin = Unproject(ndc, 0.0);
@@ -393,7 +400,12 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     // The G-buffer: texture albedo, the normal-mapped shading normal, specular colour and glow.
     float3 shading_normal = MappedNormal(material, smooth_normal);
-    gbuffer = uint4(PackColor(material.albedo), PackColor(shading_normal * 0.5 + 0.5),
+    // Alpha in the albedo's top byte: 0 without a texture or on terrain and water blends (bit 28:
+    // the first layer alone is the wrong colour), where the PBR composite lights the game's colour.
+    bool own_albedo = material.has_albedo && ((geometry >> 28) & 1) == 0;
+    gbuffer = uint4(PackColor(material.albedo) |
+                        (uint(own_albedo ? saturate(material.alpha) * 255.0 + 0.5 : 0.0) << 24),
+                    PackColor(shading_normal * 0.5 + 0.5),
                     PackColor(material.specular) | (uint(saturate(emitted.x) * 255.0 + 0.5) << 24),
                     0u);
     // Ambient occlusion: cosine-weighted directions over the hemisphere, rotated per pixel.
@@ -431,7 +443,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     // colour the game drew there.
     // shortcut: an on-screen hit takes whatever is drawn at that pixel, even if something nearer
     // covers it, and off-screen hits bring nothing; upgrade with a radiance cache.
-    if (gi_rays && !see_through) {
+    if (gi_ray_count && !see_through) {
       float3 tangent = normalize(abs(normal.y) < 0.99 ? cross(normal, float3(0.0, 1.0, 0.0))
                                                        : cross(normal, float3(1.0, 0.0, 0.0)));
       float3 bitangent = cross(normal, tangent);
@@ -440,8 +452,8 @@ void main(uint3 id : SV_DispatchThreadID) {
       if (ray_pixel) {
         for (uint k = 0; k < kRaySlots; ++k) StoreRay(ray_slots, k, 0.0, 0.0, 0);
       }
-      for (uint i = 0; i < gi_rays; ++i) {
-        float u = (float(i) + jitter) / float(gi_rays);
+      for (uint i = 0; i < gi_ray_count; ++i) {
+        float u = (float(i) + jitter) / float(gi_ray_count);
         float phi = rotation + float(i) * 2.3999632;
         float r = sqrt(u);
         RayDesc gi_ray;
@@ -473,7 +485,7 @@ void main(uint3 id : SV_DispatchThreadID) {
           StoreRay(ray_slots, i, ToMaskPixel(gi_ray.Origin), ToMaskPixel(ray_end), ray_kind);
         }
       }
-      bounce /= float(gi_rays);
+      bounce /= float(gi_ray_count);
     }
     // Reflection, one mirror ray through the normal: water and glass (mirror draws, bit 27: they
     // sample the scene's copy), Fresnel (Schlick) from 20 % facing the camera (real glass is 4 %,
@@ -563,36 +575,46 @@ void main(uint3 id : SV_DispatchThreadID) {
         lit = (relit ? sun : 1.0) * (1.0 - facing);  // edge-on faces fade out of shadow
       }
     }
+    // The sun's visibility: 1 lit, less in shadow (relit draws keep N.L times it in lit).
+    float sun_seen = relit ? (sun > 0.0 ? lit / sun : 0.0) : lit;
+    uint entry = hit_query.CommittedGeometryIndex() * RT_GEOMETRY_ENTRY_BYTES;
+    // PBR mode: one sun for every surface (game-lit draws have no light colours of their own).
+    float3 sun_color = pbr ? float3(pbr_sun_r, pbr_sun_g, pbr_sun_b)
+                           : asfloat(geometry_offsets.Load3(entry + RT_ENTRY_SUN));
+    float3 ambient_color = asfloat(geometry_offsets.Load3(entry + RT_ENTRY_AMBIENT));
+    // PBR mode lights every surface here, through its normal-mapped normal; else relit ones
+    // through their smooth normal.
+    float3 light_normal = pbr ? shading_normal : smooth_normal;
+    float n_l = saturate(dot(light_normal, light_direction));
+    gbuffer.w = asuint(n_l * sun_seen);  // direct sun for the PBR composite
     if (relit) {
       depth = -depth;  // marks it for the composite
-      uint entry = hit_query.CommittedGeometryIndex() * RT_GEOMETRY_ENTRY_BYTES;
-      float3 sun_color = asfloat(geometry_offsets.Load3(entry + 4));
-      // The sun's highlight, GGX with Smith visibility and Schlick Fresnel for a non-metal (4 %
-      // head-on), times what the traced sun ray sees. It adds light rather than multiplying the
-      // surface's colour: it goes with the reflection (the composite divides that by the albedo).
-      // shortcut: one roughness for every surface (the game keeps gloss in a texture the trace
-      // can't read); upgrade by sampling it.
+    }
+    if (relit || pbr) {
+      // The sun's highlight, GGX with Smith visibility and Schlick Fresnel, times what the traced
+      // sun ray sees. It adds light rather than multiplying the surface's colour: it goes with
+      // the reflection (the composite divides that by the albedo).
+      // shortcut: one roughness for every surface (Giants' specular maps hold colour, no gloss);
+      // upgrade with a roughness from a texture pack.
       float spec_flag = asfloat(geometry_offsets.Load(entry + RT_ENTRY_SPECULAR));
-      if ((spec_flag > 0.0 || material.has_specular) && specular_strength > 0.0 && sun > 0.0) {
+      if ((spec_flag > 0.0 || material.has_specular) && specular_strength > 0.0 && n_l > 0.0) {
         const float roughness = 0.5;
         float a2 = roughness * roughness * roughness * roughness;
         float3 v = -direction;
         float3 h = normalize(light_direction + v);
-        float n_h = saturate(dot(smooth_normal, h));
-        float n_v = max(dot(smooth_normal, v), 1e-3);
+        float n_h = saturate(dot(light_normal, h));
+        float n_v = max(dot(light_normal, v), 1e-3);
         float d_term = n_h * n_h * (a2 - 1.0) + 1.0;
         float distribution = a2 / (3.14159265 * d_term * d_term);
         float k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
-        float visibility_term = 1.0 / ((sun * (1.0 - k) + k) * (n_v * (1.0 - k) + k) * 4.0);
+        float visibility_term = 1.0 / ((n_l * (1.0 - k) + k) * (n_v * (1.0 - k) + k) * 4.0);
         // F0 from the specular map where there is one (metal bands tinted, wood dim), else 4 %.
         float3 f0 = material.has_specular ? material.specular : 0.04.xxx;
         float3 fresnel = f0 + (1.0 - f0) * pow(1.0 - saturate(dot(v, h)), 5.0);
-        float sun_seen = lit / sun;  // 1 lit, less in shadow
         // Times 2 like the game's own lighting (its colours are half of the light).
-        reflection += 2.0 * sun_color * (distribution * visibility_term * fresnel * sun * sun_seen *
+        reflection += 2.0 * sun_color * (distribution * visibility_term * fresnel * n_l * sun_seen *
                                          specular_strength);
       }
-      float3 ambient_color = asfloat(geometry_offsets.Load3(entry + 16));
       light_colors = uint3(f32tof16(sun_color.r) | (f32tof16(sun_color.g) << 16),
                            f32tof16(sun_color.b) | (f32tof16(ambient_color.r) << 16),
                            f32tof16(ambient_color.g) | (f32tof16(ambient_color.b) << 16));

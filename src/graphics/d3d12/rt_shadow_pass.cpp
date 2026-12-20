@@ -56,6 +56,18 @@ REXCVAR_DEFINE_STRING(rt_probe, "", "GPU/D3D12",
                       "\"X Y\": with rt_shadow_debug, log which streamed draw (geometry index) is "
                       "seen at that mask pixel; with it set, rt_log the frame's draws by index")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(rt_pbr, false, "GPU/D3D12",
+                    "Light every textured surface from its own material only (albedo, normal map, "
+                    "specular map): ray traced sun, sky, bounce light, glow and reflections replace "
+                    "the game's lighting")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_STRING(rt_pbr_sun, "0.5 0.46 0.4", "GPU/D3D12",
+                      "\"R G B\": rt_pbr's sun colour (half of its light, as the game's colours)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_STRING(rt_pbr_sky, "0.24 0.26 0.32", "GPU/D3D12",
+                      "\"R G B\": rt_pbr's sky (ambient) colour, occluded by the traced ambient "
+                      "occlusion")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_DOUBLE(rt_specular_strength, 1.0, "GPU/D3D12",
                       "Sun highlights (GGX, Fresnel) on surfaces the game gave a specular term, "
                       "shadowed by the traced sun ray; 0 none")
@@ -169,7 +181,7 @@ bool RtShadowPass::Initialize(const ui::d3d12::D3D12Provider& provider) {
 
   D3D12_ROOT_PARAMETER composite_parameters[2] = {};
   composite_parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-  composite_parameters[0].Constants.Num32BitValues = 9;
+  composite_parameters[0].Constants.Num32BitValues = 16;
   composite_parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
   composite_parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
   composite_parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
@@ -183,11 +195,12 @@ bool RtShadowPass::Initialize(const ui::d3d12::D3D12Provider& provider) {
 ID3D12PipelineState* RtShadowPass::GetCompositePipeline(DXGI_FORMAT color_format,
                                                        DXGI_FORMAT depth_format,
                                                        uint32_t sample_count,
-                                                       uint32_t sample_mask) {
+                                                       uint32_t sample_mask, bool replace) {
   if (!composite_root_signature_) return nullptr;
   for (const CompositePipeline& entry : composite_pipelines_) {
     if (entry.color_format == color_format && entry.depth_format == depth_format &&
-        entry.sample_count == sample_count && entry.sample_mask == sample_mask) {
+        entry.sample_count == sample_count && entry.sample_mask == sample_mask &&
+        entry.replace == replace) {
       return entry.pipeline.Get();
     }
   }
@@ -197,7 +210,7 @@ ID3D12PipelineState* RtShadowPass::GetCompositePipeline(DXGI_FORMAT color_format
   desc.PS = {rt_shadow_composite_ps, sizeof(rt_shadow_composite_ps)};
   // dest = dest * shader colour, alpha kept.
   D3D12_RENDER_TARGET_BLEND_DESC& blend = desc.BlendState.RenderTarget[0];
-  blend.BlendEnable = TRUE;
+  blend.BlendEnable = replace ? FALSE : TRUE;
   // dest * src.rgb (bounce light) + dest * src.a (shadow and occlusion).
   blend.SrcBlend = D3D12_BLEND_DEST_COLOR;
   blend.DestBlend = D3D12_BLEND_SRC_ALPHA;
@@ -217,7 +230,7 @@ ID3D12PipelineState* RtShadowPass::GetCompositePipeline(DXGI_FORMAT color_format
   desc.NumRenderTargets = 1;
   desc.RTVFormats[0] = color_format;
   desc.SampleDesc.Count = sample_count;
-  CompositePipeline entry = {color_format, depth_format, sample_count, sample_mask};
+  CompositePipeline entry = {color_format, depth_format, sample_count, sample_mask, replace};
   if (FAILED(device_->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&entry.pipeline)))) {
     REXLOG_WARN("RtShadowPass: no composite pipeline for format {} with {} samples",
                 uint32_t(color_format), sample_count);
@@ -348,7 +361,11 @@ void RtShadowPass::Dispatch(DeferredCommandList& commands, D3D12_GPU_VIRTUAL_ADD
   Constants& c = job->constants;
   std::copy(clip_to_view, clip_to_view + 16, c.clip_to_view);
   std::copy(clip_from_view, clip_from_view + 16, c.clip_from_view);
-  c.gi_rays = scene_color_valid ? uint32_t(std::clamp(REXCVAR_GET(rt_gi_rays), 0, 64)) : 0;
+  c.gi_rays = (scene_color_valid ? uint32_t(std::clamp(REXCVAR_GET(rt_gi_rays), 0, 64)) : 0) |
+              (REXCVAR_GET(rt_pbr) ? 1u << 16 : 0u);
+  c.pbr_sun[0] = c.pbr_sun[1] = c.pbr_sun[2] = 0.5f;
+  std::sscanf(REXCVAR_GET(rt_pbr_sun).c_str(), "%f %f %f", &c.pbr_sun[0], &c.pbr_sun[1],
+              &c.pbr_sun[2]);
   c.gi_distance = float(REXCVAR_GET(rt_gi_distance));
   c.color_offset[0] = color_offset_x;
   c.color_offset[1] = color_offset_y;
