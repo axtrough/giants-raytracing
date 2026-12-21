@@ -8,6 +8,7 @@
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
+#include <rex/math.h>
 #include <rex/ui/d3d12/d3d12_util.h>
 
 #include "../shaders/rt_layout.hlsli"
@@ -371,9 +372,16 @@ void RtShadowPass::Dispatch(DeferredCommandList& commands, D3D12_GPU_VIRTUAL_ADD
   std::copy(clip_from_view, clip_from_view + 16, c.clip_from_view);
   c.gi_rays = (scene_color_valid ? uint32_t(std::clamp(REXCVAR_GET(rt_gi_rays), 0, 64)) : 0) |
               (REXCVAR_GET(rt_pbr) ? 1u << 16 : 0u);
-  c.pbr_sun[0] = c.pbr_sun[1] = c.pbr_sun[2] = 0.5f;
-  std::sscanf(REXCVAR_GET(rt_pbr_sun).c_str(), "%f %f %f", &c.pbr_sun[0], &c.pbr_sun[1],
-              &c.pbr_sun[2]);
+  float pbr[6] = {0.5f, 0.5f, 0.5f, 0.3f, 0.3f, 0.3f};
+  std::sscanf(REXCVAR_GET(rt_pbr_sun).c_str(), "%f %f %f", &pbr[0], &pbr[1], &pbr[2]);
+  std::sscanf(REXCVAR_GET(rt_pbr_sky).c_str(), "%f %f %f", &pbr[3], &pbr[4], &pbr[5]);
+  uint16_t pbr_half[6];
+  for (int i = 0; i < 6; ++i) {
+    pbr_half[i] = rex::float_to_xenos_half(std::clamp(pbr[i], 0.0f, 16.0f), false, true);
+  }
+  for (int i = 0; i < 3; ++i) {
+    c.pbr_light[i] = uint32_t(pbr_half[2 * i]) | (uint32_t(pbr_half[2 * i + 1]) << 16);
+  }
   c.gi_distance = float(REXCVAR_GET(rt_gi_distance));
   c.color_offset[0] = color_offset_x;
   c.color_offset[1] = color_offset_y;

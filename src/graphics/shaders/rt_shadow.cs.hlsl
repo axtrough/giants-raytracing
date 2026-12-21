@@ -37,7 +37,8 @@ cbuffer Constants : register(b0) {
   int2 color_offset;  // the scene viewport's origin in scene_color
   uint probe;         // rt_probe pixel, x | y << 13 | pass << 26; 0xFFFFFFFF none
   float specular_strength;
-  float pbr_sun_r, pbr_sun_g, pbr_sun_b;  // rt_pbr's sun colour  // sun highlights; 0 none
+  // rt_pbr's sun and sky colours, six half floats: sun r | g << 16, sun b | sky r << 16, sky g | b.
+  uint pbr_light_0, pbr_light_1, pbr_light_2;
   float parallax;  // relief depth in texels (rt_parallax, only with rt_pbr); 0 none
 };
 
@@ -586,7 +587,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     // Times reflection_strength.
     float shine = material.has_specular
                       ? saturate((max(material.specular.r,
-                                      max(material.specular.g, material.specular.b)) - 0.55) / 0.3)
+                                      max(material.specular.g, material.specular.b)) - 0.7) / 0.25)
                       : 0.0;
     bool mirror_draw = ((geometry >> 27) & 1) != 0;
     if (mirror_draw || shine > 0.0) {
@@ -596,7 +597,10 @@ void main(uint3 id : SV_DispatchThreadID) {
         float schlick = pow(1.0 - cos_view, 5.0);
         float3 weight = mirror_draw
                             ? lerp(0.2, 1.0, schlick).xxx
-                            : (material.specular + (1.0 - material.specular) * schlick) * shine;
+                            // Half: Giants' specular maps are bright for its weak Phong term,
+                            // and as full mirrors wood and cloth looked lacquered.
+                            : (material.specular + (1.0 - material.specular) * schlick) * shine *
+                                  0.5;
         weight = saturate(weight * reflection_strength);
         float3 mirror = reflect(direction, reflect_normal);
         if (dot(mirror, normal) <= 0.0) mirror = reflect(direction, normal);
@@ -622,8 +626,14 @@ void main(uint3 id : SV_DispatchThreadID) {
                                   PixelFootprint(t_hit + reflect_query.CommittedRayT()),
                                   on_screen, known);
           reflect_kind = on_screen ? 4 : 2;
+        } else if (pbr && mirror_draw) {
+          // PBR mode: water and glass reflect the sky where the ray misses, as bright as its light
+          // (doubled like the game's colours). Not shiny parts (spec map): wood went chrome.
+          reflected = 2.0 * float3(f16tof32(pbr_light_1 >> 16), f16tof32(pbr_light_2),
+                                   f16tof32(pbr_light_2 >> 16));
+          known = true;
         }
-        // shortcut: a miss (the sky, drawn after the scene) or a hit with nothing known of its
+        // shortcut: else a miss (the sky, drawn after the scene) or a hit with nothing known of its
         // light (off screen, untextured) reflects nothing: the surface keeps its own light there.
         float3 fresnel = known ? weight : 0.0;
         reflect_weight = max(fresnel.r, max(fresnel.g, fresnel.b));
@@ -671,7 +681,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     float sun_seen = relit ? (sun > 0.0 ? lit / sun : 0.0) : lit;
     uint entry = hit_query.CommittedGeometryIndex() * RT_GEOMETRY_ENTRY_BYTES;
     // PBR mode: one sun for every surface (game-lit draws have no light colours of their own).
-    float3 sun_color = pbr ? float3(pbr_sun_r, pbr_sun_g, pbr_sun_b)
+    float3 sun_color = pbr ? float3(f16tof32(pbr_light_0), f16tof32(pbr_light_0 >> 16),
+                                    f16tof32(pbr_light_1))
                            : asfloat(geometry_offsets.Load3(entry + RT_ENTRY_SUN));
     float3 ambient_color = asfloat(geometry_offsets.Load3(entry + RT_ENTRY_AMBIENT));
     // PBR mode lights every surface here, through its normal-mapped normal; else relit ones
@@ -690,7 +701,8 @@ void main(uint3 id : SV_DispatchThreadID) {
       // upgrade with a roughness from a texture pack.
       float spec_flag = asfloat(geometry_offsets.Load(entry + RT_ENTRY_SPECULAR));
       if ((spec_flag > 0.0 || material.has_specular) && specular_strength > 0.0 && n_l > 0.0) {
-        const float roughness = 0.5;
+        // 0.7: broad and dim; 0.5 made every textured surface look varnished.
+        const float roughness = 0.7;
         float a2 = roughness * roughness * roughness * roughness;
         float3 v = -direction;
         float3 h = normalize(light_direction + v);

@@ -86,7 +86,9 @@ class RtShadowPass {
     // down; 0xFFFFFFFF none.
     uint32_t probe;
     float specular_strength;
-    float pbr_sun[3];  // rt_pbr: the sun's colour for every surface (half of its light, as the game)
+    // rt_pbr: the sun's colour for every surface and the sky's (half of their light, as the
+    // game's), six half floats: sun r | g << 16, sun b | sky r << 16, sky g | b << 16.
+    uint32_t pbr_light[3];
     float parallax;    // rt_parallax: relief depth in texels; 0 none
   };
   // D3D12 allows 64 root signature DWORDs: these constants, 4 root views (2 each), 2 tables.
