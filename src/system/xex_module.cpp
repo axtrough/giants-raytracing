@@ -15,11 +15,13 @@
 #include "pe/pe_image.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <unordered_map>
 
 #include <fmt/format.h>
 
+#include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/memory.h>
@@ -32,6 +34,10 @@
 #include <rex/system/xex_module.h>
 #include <rex/system/xmodule.h>
 #include <rex/types.h>
+
+REXCVAR_DEFINE_STRING(dump_xex_image, "", "Kernel",
+                      "Debug: write the loaded executable's image (decrypted and unpacked, as at "
+                      "its base address) to this file, for reverse engineering");
 
 static const uint8_t xe_xex2_retail_key[16] = {0x20, 0xB1, 0x85, 0xA5, 0x9D, 0x28, 0xFD, 0xC3,
                                                0x40, 0x58, 0x3F, 0xBB, 0x08, 0x96, 0xBF, 0x91};
@@ -975,6 +981,18 @@ bool XexModule::Load(const std::string_view name, const std::string_view path, c
       CheckImageDigests(memory()->TranslateVirtual<const uint8_t*>(base_address_), base_address_,
                         loaded_image_size_, sec_header->page_descriptors, count,
                         memory()->LookupHeap(base_address_)->page_size());
+    }
+    const std::string& dump = REXCVAR_GET(dump_xex_image);
+    if (!dump.empty()) {
+      if (std::FILE* f = std::fopen(dump.c_str(), "wb")) {
+        std::fwrite(memory()->TranslateVirtual<const uint8_t*>(base_address_), 1,
+                    loaded_image_size_, f);
+        std::fclose(f);
+        REXLOG_INFO("dump_xex_image: {} bytes at {:08X} to {}", loaded_image_size_,
+                    base_address_, dump);
+      } else {
+        REXLOG_ERROR("dump_xex_image: can't write {}", dump);
+      }
     }
   }
 
