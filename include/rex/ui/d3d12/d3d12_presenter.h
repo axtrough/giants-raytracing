@@ -20,6 +20,7 @@
 
 #include <rex/math.h>
 #include <rex/ui/d3d12/d3d12_frame_share.h>
+#include <rex/ui/d3d12/d3d12_hdr.h>
 #include <rex/ui/d3d12/d3d12_provider.h>
 #include <rex/ui/d3d12/d3d12_submission_tracker.h>
 #include <rex/ui/presenter.h>
@@ -57,6 +58,12 @@ class D3D12Presenter final : public Presenter {
 
   // The format used internally by Windows composition.
   static constexpr DXGI_FORMAT kSwapChainFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
+  // Of what the picture and the interface are painted into.
+  static DXGI_FORMAT PaintFormat() { return Hdr() ? D3D12HdrOutput::kFormat : kSwapChainFormat; }
+
+  // Of the next guest output to be refreshed, from the thread that does it. Not inline: the GPU plugin is built
+  // without some of this class's members.
+  void SetGuestOutputFormat(DXGI_FORMAT format);
 
   // The callback must use the main direct queue of the provider.
   class D3D12GuestOutputRefreshContext final : public GuestOutputRefreshContext {
@@ -296,6 +303,9 @@ class D3D12Presenter final : public Presenter {
   // particular on the Windows 10 version and hardware support), primarily for
   // variable refresh rate support.
   bool dxgi_supports_tearing_ = false;
+
+  DXGI_FORMAT guest_output_format_ = kGuestOutputFormat;
+  D3D12HdrOutput hdr_output_;  // connected with the swap chain, if Hdr()
 
   // Static objects for guest output presentation, used only when painting the
   // main target (can be destroyed only after awaiting main target usage

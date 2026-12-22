@@ -55,6 +55,7 @@ if(REXGLUE_USE_D3D12)
         d3d12/d3d12_cpu_descriptor_pool.cpp
         d3d12/d3d12_descriptor_heap_pool.cpp
         d3d12/d3d12_frame_share.cpp
+        d3d12/d3d12_hdr.cpp
         d3d12/d3d12_other_picture.cpp
         d3d12/d3d12_immediate_drawer.cpp
         d3d12/d3d12_presenter.cpp

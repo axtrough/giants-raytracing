@@ -2237,6 +2237,9 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
     guest_output_width = uint32_t(other_desc.Width);
     guest_output_height = other_desc.Height;
   }
+  const DXGI_FORMAT guest_output_format =
+      other_picture ? other_picture->GetDesc().Format : ui::d3d12::D3D12Presenter::kGuestOutputFormat;
+  static_cast<ui::d3d12::D3D12Presenter*>(presenter)->SetGuestOutputFormat(guest_output_format);
 
   system::X_VIDEO_MODE video_mode;
   kernel::xboxkrnl::VdQueryVideoMode(&video_mode);
@@ -2263,7 +2266,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
 
   presenter->RefreshGuestOutput(
       guest_output_width, guest_output_height, display_width, display_height,
-      [this, &swap_texture_srv_desc, &other_picture, frontbuffer_format, swap_texture_resource, guest_output_width,
+      [this, &swap_texture_srv_desc, &other_picture, guest_output_format, frontbuffer_format, swap_texture_resource, guest_output_width,
        guest_output_height](ui::Presenter::GuestOutputRefreshContext& context) -> bool {
         const ui::d3d12::D3D12Provider& provider = GetD3D12Provider();
         ID3D12Device* device = provider.GetDevice();
@@ -2403,7 +2406,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
         // transitioned back to apply_gamma_dest_initial_state!
         D3D12_UNORDERED_ACCESS_VIEW_DESC apply_gamma_dest_uav_desc;
         apply_gamma_dest_uav_desc.Format =
-            use_fxaa ? kFxaaSourceTextureFormat : ui::d3d12::D3D12Presenter::kGuestOutputFormat;
+            use_fxaa ? kFxaaSourceTextureFormat : guest_output_format;
         apply_gamma_dest_uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
         apply_gamma_dest_uav_desc.Texture2D.MipSlice = 0;
         apply_gamma_dest_uav_desc.Texture2D.PlaneSlice = 0;
@@ -2484,7 +2487,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
                 UINT(FxaaRootParameter::kConstants), sizeof(fxaa_constants) / sizeof(uint32_t),
                 &fxaa_constants, 0);
             D3D12_UNORDERED_ACCESS_VIEW_DESC fxaa_dest_uav_desc;
-            fxaa_dest_uav_desc.Format = ui::d3d12::D3D12Presenter::kGuestOutputFormat;
+            fxaa_dest_uav_desc.Format = guest_output_format;
             fxaa_dest_uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
             fxaa_dest_uav_desc.Texture2D.MipSlice = 0;
             fxaa_dest_uav_desc.Texture2D.PlaneSlice = 0;
@@ -2539,7 +2542,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
                                   ui::d3d12::D3D12Presenter::kGuestOutputInternalState,
                                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             D3D12_UNORDERED_ACCESS_VIEW_DESC overlay_uav_desc = {};
-            overlay_uav_desc.Format = ui::d3d12::D3D12Presenter::kGuestOutputFormat;
+            overlay_uav_desc.Format = guest_output_format;
             overlay_uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
             device->CreateUnorderedAccessView(guest_output_resource, nullptr, &overlay_uav_desc,
                                               overlay_output.first);

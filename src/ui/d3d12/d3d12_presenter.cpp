@@ -17,6 +17,8 @@
 #include <thread>
 #include <utility>
 
+#include <DirectXPackedVector.h>
+
 #include <rex/assert.h>
 #include <rex/cvar.h>
 #include <rex/logging.h>
@@ -329,6 +331,14 @@ bool D3D12Presenter::CaptureGuestOutput(RawImage& image_out) {
     const uint32_t* source_row = reinterpret_cast<const uint32_t*>(
         reinterpret_cast<const uint8_t*>(mapping) + copy_dest.PlacedFootprint.Offset +
         size_t(copy_dest.PlacedFootprint.Footprint.RowPitch) * y);
+    if (texture_desc.Format == D3D12HdrOutput::kFormat) {  // as without HDR, white is the brightest
+      const uint16_t* halves = reinterpret_cast<const uint16_t*>(source_row);
+      uint8_t* bytes = reinterpret_cast<uint8_t*>(dest_row);
+      for (uint32_t x = 0; x < image_out.width * 4; ++x) {
+        bytes[x] = x % 4 == 3 ? 255 : uint8_t(std::clamp(DirectX::PackedVector::XMConvertHalfToFloat(halves[x]), 0.0f, 1.0f) * 255 + 0.5f);
+      }
+      continue;
+    }
     for (uint32_t x = 0; x < image_out.width; ++x) {
       dest_row[x] = Packed10bpcRGBTo8bpcBytes(source_row[x]);
     }
@@ -395,7 +405,7 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
     DXGI_SWAP_CHAIN_DESC1 swap_chain_desc;
     swap_chain_desc.Width = UINT(new_swap_chain_width);
     swap_chain_desc.Height = UINT(new_swap_chain_height);
-    swap_chain_desc.Format = kSwapChainFormat;
+    swap_chain_desc.Format = PaintFormat();
     swap_chain_desc.Stereo = FALSE;
     swap_chain_desc.SampleDesc.Count = 1;
     swap_chain_desc.SampleDesc.Quality = 0;
@@ -467,6 +477,11 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
   }
 
   ID3D12Device* device = provider_.GetDevice();
+  if (Hdr() && !hdr_output_.Connect(provider_, paint_context_.swap_chain.Get(), paint_context_.swap_chain_width,
+                                    paint_context_.swap_chain_height)) {
+    paint_context_.DestroySwapChain();
+    return SurfacePaintConnectResult::kFailure;
+  }
 
   // Create the RTV descriptors.
   D3D12_CPU_DESCRIPTOR_HANDLE rtv_heap_start =
@@ -477,7 +492,7 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
   rtv_desc.Texture2D.PlaneSlice = 0;
   for (uint32_t i = 0; i < PaintContext::kSwapChainBufferCount; ++i) {
     ID3D12Resource* swap_chain_buffer = paint_context_.swap_chain_buffers[i].Get();
-    rtv_desc.Format = kSwapChainFormat;
+    rtv_desc.Format = PaintFormat();
     device->CreateRenderTargetView(
         swap_chain_buffer, &rtv_desc,
         provider_.OffsetRTVDescriptor(rtv_heap_start, PaintContext::kRTVIndexSwapChainBuffer0 + i));
@@ -490,6 +505,8 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
 void D3D12Presenter::DisconnectPaintingFromSurfaceFromUIThreadImpl() {
   paint_context_.DestroySwapChain();
 }
+
+void D3D12Presenter::SetGuestOutputFormat(DXGI_FORMAT format) { guest_output_format_ = format; }
 
 bool D3D12Presenter::RefreshGuestOutputImpl(
     uint32_t mailbox_index, uint32_t frontbuffer_width, uint32_t frontbuffer_height,
@@ -505,7 +522,8 @@ bool D3D12Presenter::RefreshGuestOutputImpl(
     D3D12_RESOURCE_DESC guest_output_resource_current_desc =
         guest_output_resource_ref.second->GetDesc();
     if (guest_output_resource_current_desc.Width != frontbuffer_width ||
-        guest_output_resource_current_desc.Height != frontbuffer_height) {
+        guest_output_resource_current_desc.Height != frontbuffer_height ||
+        guest_output_resource_current_desc.Format != guest_output_format_) {
       // Main target painting has its own reference to the textures for reading
       // in its own submission tracker timeline, safe to release here.
       guest_output_resource_refresher_submission_tracker_.AwaitSubmissionCompletion(
@@ -522,7 +540,7 @@ bool D3D12Presenter::RefreshGuestOutputImpl(
     guest_output_resource_new_desc.Height = frontbuffer_height;
     guest_output_resource_new_desc.DepthOrArraySize = 1;
     guest_output_resource_new_desc.MipLevels = 1;
-    guest_output_resource_new_desc.Format = kGuestOutputFormat;
+    guest_output_resource_new_desc.Format = guest_output_format_;
     guest_output_resource_new_desc.SampleDesc.Count = 1;
     guest_output_resource_new_desc.SampleDesc.Quality = 0;
     guest_output_resource_new_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
@@ -607,6 +625,10 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
   D3D12_CPU_DESCRIPTOR_HANDLE back_buffer_rtv = provider_.OffsetRTVDescriptor(
       rtv_heap_start, PaintContext::kRTVIndexSwapChainBuffer0 + back_buffer_index);
   ID3D12Resource* back_buffer = paint_context_.swap_chain_buffers[back_buffer_index].Get();
+  if (Hdr()) {
+    back_buffer = hdr_output_.picture();
+    back_buffer_rtv = hdr_output_.target();
+  }
   bool back_buffer_acquired = false;
   bool back_buffer_bound = false;
   bool back_buffer_clear_needed = true;
@@ -632,6 +654,11 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
     // (and multiple threads can't paint the main target at the same time).
   }
 
+  if (Hdr()) {
+    // The sharpening ones know nothing brighter than white.
+    guest_output_paint_config.SetEffect(GuestOutputPaintConfig::Effect::kBilinear);
+    guest_output_paint_config.SetDither(false);
+  }
   if (guest_output_resource) {
     // Its commands must be on the queue before the painting's.
     AwaitGuestOutputEnqueued(guest_output_submission);
@@ -706,7 +733,7 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
             std::make_pair(UINT64(0), guest_output_resource);
         // Create the SRV descriptor of the new texture.
         D3D12_SHADER_RESOURCE_VIEW_DESC guest_output_resource_srv_desc;
-        guest_output_resource_srv_desc.Format = kGuestOutputFormat;
+        guest_output_resource_srv_desc.Format = guest_output_resource->GetDesc().Format;
         guest_output_resource_srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         guest_output_resource_srv_desc.Shader4ComponentMapping =
             D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
@@ -1163,7 +1190,14 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
   }
 
   // The picture is complete, the UI included: a copy for a program that asked for it.
+  // shortcut: with Hdr() that is a float picture; to be converted when such a program is to work with it.
   const bool frame_shared = frame_shares_.Record(device, command_list, back_buffer);
+
+  if (Hdr()) {
+    back_buffer = paint_context_.swap_chain_buffers[back_buffer_index].Get();
+    hdr_output_.Show(command_list, back_buffer,
+                     provider_.OffsetRTVDescriptor(rtv_heap_start, PaintContext::kRTVIndexSwapChainBuffer0 + back_buffer_index));
+  }
 
   // End drawing to the back buffer.
   D3D12_RESOURCE_BARRIER barrier_rtv_to_present;
@@ -1476,7 +1510,7 @@ bool D3D12Presenter::InitializeSurfaceIndependent() {
       }
     }
     if (CanGuestOutputPaintEffectBeFinal(guest_output_paint_effect)) {
-      guest_output_paint_pipeline_desc.RTVFormats[0] = kSwapChainFormat;
+      guest_output_paint_pipeline_desc.RTVFormats[0] = PaintFormat();
       if (FAILED(device->CreateGraphicsPipelineState(
               &guest_output_paint_pipeline_desc,
               IID_PPV_ARGS(&guest_output_paint_final_pipelines_[i])))) {

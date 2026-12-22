@@ -153,7 +153,7 @@ bool D3D12ImmediateDrawer::Initialize() {
   pipeline_desc.InputLayout.NumElements = UINT(rex::countof(pipeline_input_elements));
   pipeline_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
   pipeline_desc.NumRenderTargets = 1;
-  pipeline_desc.RTVFormats[0] = D3D12Presenter::kSwapChainFormat;
+  pipeline_desc.RTVFormats[0] = D3D12Presenter::PaintFormat();
   pipeline_desc.SampleDesc.Count = 1;
   if (FAILED(
           device->CreateGraphicsPipelineState(&pipeline_desc, IID_PPV_ARGS(&pipeline_triangle_)))) {
