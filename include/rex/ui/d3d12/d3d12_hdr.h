@@ -12,9 +12,12 @@ namespace rex::ui::d3d12 {
 
 class D3D12Provider;
 
-// The setting hdr as it was at the start. With it everything is painted into a float picture, colours as they
-// are shown, where values above 1 are brighter than white, and that goes to the screen in the end.
+// With HDR everything is painted into a float picture, colours as they are shown, where values above 1 are brighter
+// than white, and that goes to the screen in the end. The setting may change at any time: Hdr() is what the window is
+// made for now. The presenter follows with SwitchHdr() while nothing paints.
 bool Hdr();
+bool HdrWanted();
+void SwitchHdr();
 
 // For a calibration. In nits; brightest is 0 while HDR is off in Windows.
 struct HdrScreen {

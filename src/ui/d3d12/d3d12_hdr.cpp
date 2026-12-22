@@ -15,7 +15,7 @@
 #include <rex/ui/d3d12/d3d12_util.h>
 
 REXCVAR_DEFINE_BOOL(hdr, false, "UI/D3D12", "HDR, if it is on in Windows: what is brighter than white is shown brighter")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_INT32(hdr_white, 0, "UI/D3D12", "With HDR: how bright white is, in nits; 0: as other programs' in Windows")
     .range(0, 500)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -73,10 +73,14 @@ float WindowsWhite(HMONITOR monitor) {
 HdrScreen GetHdrScreen() { return {brightest, windows_white}; }
 void ShowHdrPeakTest(bool on) { peak_test = on; }
 
-bool Hdr() {
-  static const bool on = REXCVAR_GET(hdr);
-  return on;
+static std::atomic<bool>& HdrNow() {
+  static std::atomic<bool> now = REXCVAR_GET(hdr);
+  return now;
 }
+
+bool Hdr() { return HdrNow(); }
+bool HdrWanted() { return REXCVAR_GET(hdr); }
+void SwitchHdr() { HdrNow() = REXCVAR_GET(hdr); }
 
 bool D3D12HdrOutput::Connect(const D3D12Provider& provider, IDXGISwapChain3* swap_chain, UINT width, UINT height) {
   ID3D12Device* device = provider.GetDevice();

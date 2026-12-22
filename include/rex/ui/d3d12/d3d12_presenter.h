@@ -59,7 +59,7 @@ class D3D12Presenter final : public Presenter {
   // The format used internally by Windows composition.
   static constexpr DXGI_FORMAT kSwapChainFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
   // Of what the picture and the interface are painted into.
-  static DXGI_FORMAT PaintFormat() { return Hdr() ? D3D12HdrOutput::kFormat : kSwapChainFormat; }
+  static DXGI_FORMAT PaintFormat(bool hdr = Hdr()) { return hdr ? D3D12HdrOutput::kFormat : kSwapChainFormat; }
 
   // Of the next guest output to be refreshed, from the thread that does it. Not inline: the GPU plugin is built
   // without some of this class's members.
@@ -315,7 +315,7 @@ class D3D12Presenter final : public Presenter {
   std::array<Microsoft::WRL::ComPtr<ID3D12PipelineState>, size_t(GuestOutputPaintEffect::kCount)>
       guest_output_paint_intermediate_pipelines_;
   std::array<Microsoft::WRL::ComPtr<ID3D12PipelineState>, size_t(GuestOutputPaintEffect::kCount)>
-      guest_output_paint_final_pipelines_;
+      guest_output_paint_final_pipelines_[2];  // without and with HDR
 
   // The first is the refresher submission tracker fence value at which the
   // guest output texture was last refreshed, the second is the reference to the

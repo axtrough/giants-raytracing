@@ -362,8 +362,10 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
   // ConnectOrReconnectPaintingToSurfaceFromUIThread may be called only for the
   // surface of the current swap chain or when the old swap chain has already
   // been destroyed, if the surface is the same, try resizing.
+  const bool other_format = Hdr() != HdrWanted();
+  if (other_format) SwitchHdr();
   if (paint_context_.swap_chain) {
-    if (was_paintable && paint_context_.swap_chain_width == new_swap_chain_width &&
+    if (was_paintable && !other_format && paint_context_.swap_chain_width == new_swap_chain_width &&
         paint_context_.swap_chain_height == new_swap_chain_height) {
       is_vsync_implicit_out = false;
       return SurfacePaintConnectResult::kSuccessUnchanged;
@@ -377,8 +379,12 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_sur
       swap_chain_buffer_ref.Reset();
     }
     bool swap_chain_resized = SUCCEEDED(paint_context_.swap_chain->ResizeBuffers(
-        0, UINT(new_swap_chain_width), UINT(new_swap_chain_height), DXGI_FORMAT_UNKNOWN,
+        0, UINT(new_swap_chain_width), UINT(new_swap_chain_height), PaintFormat(),
         paint_context_.swap_chain_allows_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0));
+    // Back from the linear colours of HDR. With HDR, hdr_output_ sets them.
+    if (swap_chain_resized && other_format && !Hdr()) {
+      paint_context_.swap_chain->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+    }
     if (swap_chain_resized) {
       for (uint32_t i = 0; i < PaintContext::kSwapChainBufferCount; ++i) {
         if (FAILED(paint_context_.swap_chain->GetBuffer(
@@ -602,6 +608,7 @@ void D3D12Presenter::PaintContext::DestroySwapChain() {
 }
 
 Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawers) {
+  if (Hdr() != HdrWanted()) return PaintResult::kNotPresentedConnectionOutdated;
   // Begin the command list with the command allocator not currently potentially
   // used on the GPU.
   UINT64 current_paint_submission = paint_context_.paint_submission_tracker.GetCurrentSubmission();
@@ -670,7 +677,7 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
     // Check if all guest output paint effects are supported by the
     // implementation.
     if (guest_output_flow.effect_count) {
-      if (!guest_output_paint_final_pipelines_[size_t(
+      if (!guest_output_paint_final_pipelines_[Hdr()][size_t(
               guest_output_flow.effects[guest_output_flow.effect_count - 1])]) {
         guest_output_flow.effect_count = 0;
       }
@@ -975,7 +982,7 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
           command_list->RSSetScissorRects(1, &scissor);
 
           command_list->SetPipelineState(
-              is_final_effect ? guest_output_paint_final_pipelines_[size_t(effect)].Get()
+              is_final_effect ? guest_output_paint_final_pipelines_[Hdr()][size_t(effect)].Get()
                               : guest_output_paint_intermediate_pipelines_[size_t(effect)].Get());
           GuestOutputPaintRootSignatureIndex guest_output_paint_root_signature_index =
               GetGuestOutputPaintRootSignatureIndex(effect);
@@ -1510,15 +1517,17 @@ bool D3D12Presenter::InitializeSurfaceIndependent() {
       }
     }
     if (CanGuestOutputPaintEffectBeFinal(guest_output_paint_effect)) {
-      guest_output_paint_pipeline_desc.RTVFormats[0] = PaintFormat();
-      if (FAILED(device->CreateGraphicsPipelineState(
-              &guest_output_paint_pipeline_desc,
-              IID_PPV_ARGS(&guest_output_paint_final_pipelines_[i])))) {
-        REXLOG_ERROR(
-            "D3D12Presenter: Failed to create the guest output painting "
-            "pipeline for effect {} writing to a swap chain buffer",
-            i);
-        return false;
+      for (const bool hdr : {false, true}) {
+        guest_output_paint_pipeline_desc.RTVFormats[0] = PaintFormat(hdr);
+        if (FAILED(device->CreateGraphicsPipelineState(
+                &guest_output_paint_pipeline_desc,
+                IID_PPV_ARGS(&guest_output_paint_final_pipelines_[hdr][i])))) {
+          REXLOG_ERROR(
+              "D3D12Presenter: Failed to create the guest output painting "
+              "pipeline for effect {} writing to a swap chain buffer",
+              i);
+          return false;
+        }
       }
     }
   }

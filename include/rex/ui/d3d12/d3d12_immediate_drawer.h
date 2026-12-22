@@ -110,8 +110,9 @@ class D3D12ImmediateDrawer final : public ImmediateDrawer {
     kCount
   };
 
-  Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline_triangle_;
-  Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline_line_;
+  // Without and with HDR.
+  Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline_triangle_[2];
+  Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline_line_[2];
 
   Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> sampler_heap_;
   D3D12_CPU_DESCRIPTOR_HANDLE sampler_heap_cpu_start_;

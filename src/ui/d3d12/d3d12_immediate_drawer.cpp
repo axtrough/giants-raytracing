@@ -151,19 +151,20 @@ bool D3D12ImmediateDrawer::Initialize() {
   pipeline_input_elements[2].AlignedByteOffset = offsetof(ImmediateVertex, color);
   pipeline_desc.InputLayout.pInputElementDescs = pipeline_input_elements;
   pipeline_desc.InputLayout.NumElements = UINT(rex::countof(pipeline_input_elements));
-  pipeline_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
   pipeline_desc.NumRenderTargets = 1;
-  pipeline_desc.RTVFormats[0] = D3D12Presenter::PaintFormat();
   pipeline_desc.SampleDesc.Count = 1;
-  if (FAILED(
-          device->CreateGraphicsPipelineState(&pipeline_desc, IID_PPV_ARGS(&pipeline_triangle_)))) {
-    REXLOG_ERROR("D3D12ImmediateDrawer: Failed to create the triangle pipeline");
-    return false;
-  }
-  pipeline_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
-  if (FAILED(device->CreateGraphicsPipelineState(&pipeline_desc, IID_PPV_ARGS(&pipeline_line_)))) {
-    REXLOG_ERROR("D3D12ImmediateDrawer: Failed to create the line pipeline");
-    return false;
+  for (const bool hdr : {false, true}) {
+    pipeline_desc.RTVFormats[0] = D3D12Presenter::PaintFormat(hdr);
+    pipeline_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    if (FAILED(device->CreateGraphicsPipelineState(&pipeline_desc, IID_PPV_ARGS(&pipeline_triangle_[hdr])))) {
+      REXLOG_ERROR("D3D12ImmediateDrawer: Failed to create the triangle pipeline");
+      return false;
+    }
+    pipeline_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
+    if (FAILED(device->CreateGraphicsPipelineState(&pipeline_desc, IID_PPV_ARGS(&pipeline_line_[hdr])))) {
+      REXLOG_ERROR("D3D12ImmediateDrawer: Failed to create the line pipeline");
+      return false;
+    }
   }
 
   // Create the samplers.
@@ -536,11 +537,11 @@ void D3D12ImmediateDrawer::Draw(const ImmediateDraw& draw) {
   switch (draw.primitive_type) {
     case ImmediatePrimitiveType::kLines:
       primitive_topology = D3D_PRIMITIVE_TOPOLOGY_LINELIST;
-      pipeline = pipeline_line_.Get();
+      pipeline = pipeline_line_[Hdr()].Get();
       break;
     case ImmediatePrimitiveType::kTriangles:
       primitive_topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-      pipeline = pipeline_triangle_.Get();
+      pipeline = pipeline_triangle_[Hdr()].Get();
       break;
     default:
       assert_unhandled_case(draw.primitive_type);
