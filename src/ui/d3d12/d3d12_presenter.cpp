@@ -1241,8 +1241,18 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
   // the GPU plugin's setting (graphics/command_processor.cpp), so it is looked up by name.
   const bool allow_tearing =
       paint_context_.swap_chain_allows_tearing && !rex::cvar::Query<bool>("vsync");
+  const auto present_start = std::chrono::steady_clock::now();
   HRESULT present_result = paint_context_.swap_chain->Present(
       0, DXGI_PRESENT_RESTART | (allow_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0));
+  // A freeze that neither the guest nor the renderer sees: say so, and whether Present itself held it up.
+  static std::chrono::steady_clock::time_point last_present;
+  const auto present_end = std::chrono::steady_clock::now();
+  const double gap = std::chrono::duration<double, std::milli>(present_end - last_present).count();
+  if (gap > 60 && gap < 60000) {
+    REXLOG_INFO("Window: no new picture for {:.0f} ms, {:.0f} of it in Present", gap,
+                std::chrono::duration<double, std::milli>(present_end - present_start).count());
+  }
+  last_present = present_end;
   // Even if presentation has failed, work might have been enqueued anyway
   // internally before the failure according to Jesse Natalie from the DirectX
   // Discord server.
