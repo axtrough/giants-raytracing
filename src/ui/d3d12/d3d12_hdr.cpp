@@ -5,7 +5,9 @@
 #include <rex/ui/d3d12/d3d12_hdr.h>
 
 #include <algorithm>
+#include <atomic>
 #include <iterator>
+#include <vector>
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
@@ -14,11 +16,14 @@
 
 REXCVAR_DEFINE_BOOL(hdr, false, "UI/D3D12", "HDR, if it is on in Windows: what is brighter than white is shown brighter")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
-REXCVAR_DEFINE_INT32(hdr_white, 200, "UI/D3D12", "With HDR: how bright white is, in nits")
-    .range(80, 500)
+REXCVAR_DEFINE_INT32(hdr_white, 0, "UI/D3D12", "With HDR: how bright white is, in nits; 0: as other programs' in Windows")
+    .range(0, 500)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_INT32(hdr_peak, 0, "UI/D3D12", "With HDR: the brightest the screen can show, in nits; 0: what it says itself")
     .range(0, 10000)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(hdr_gamma, 220, "UI/D3D12", "With HDR: the screen's gamma times 100; more makes dark parts darker")
+    .range(180, 260)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace rex::ui::d3d12 {
@@ -32,7 +37,41 @@ D3D12_RESOURCE_BARRIER Change(ID3D12Resource* resource, D3D12_RESOURCE_STATES be
   barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
   return barrier;
 }
+
+std::atomic<float> brightest = 0, windows_white = 0;  // of the screen, see HdrScreen
+std::atomic<bool> peak_test = false;
+
+// What Windows makes of white with HDR: its slider "SDR content brightness".
+// shortcut: read when the screen or its HDR changes, not when only the slider is moved.
+float WindowsWhite(HMONITOR monitor) {
+  MONITORINFOEXW info = {};
+  info.cbSize = sizeof(info);
+  UINT32 path_count = 0, mode_count = 0;
+  if (!GetMonitorInfoW(monitor, &info) ||
+      GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) != ERROR_SUCCESS) {
+    return 0;
+  }
+  std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
+  std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
+  if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(), &mode_count, modes.data(), nullptr) !=
+      ERROR_SUCCESS) {
+    return 0;
+  }
+  paths.resize(path_count);
+  for (const DISPLAYCONFIG_PATH_INFO& path : paths) {
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME name = {};
+    name.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(name), path.sourceInfo.adapterId, path.sourceInfo.id};
+    if (DisplayConfigGetDeviceInfo(&name.header) != ERROR_SUCCESS || wcscmp(name.viewGdiDeviceName, info.szDevice)) continue;
+    DISPLAYCONFIG_SDR_WHITE_LEVEL level = {};
+    level.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, sizeof(level), path.targetInfo.adapterId, path.targetInfo.id};
+    if (DisplayConfigGetDeviceInfo(&level.header) == ERROR_SUCCESS) return float(level.SDRWhiteLevel) * 80 / 1000;
+  }
+  return 0;
+}
 }  // namespace
+
+HdrScreen GetHdrScreen() { return {brightest, windows_white}; }
+void ShowHdrPeakTest(bool on) { peak_test = on; }
 
 bool Hdr() {
   static const bool on = REXCVAR_GET(hdr);
@@ -100,7 +139,8 @@ void D3D12HdrOutput::FindScreen() {
   const HMONITOR monitor = MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
   if (factory_ && factory_->IsCurrent() && monitor == monitor_) return;
   monitor_ = monitor;
-  brightest_ = 0;
+  brightest = 0;
+  windows_white = WindowsWhite(monitor);
   // Only a new factory knows of the change.
   const auto create = reinterpret_cast<decltype(&CreateDXGIFactory1)>(
       GetProcAddress(GetModuleHandleW(L"dxgi.dll"), "CreateDXGIFactory1"));
@@ -112,9 +152,10 @@ void D3D12HdrOutput::FindScreen() {
       Microsoft::WRL::ComPtr<IDXGIOutput6> screen;
       DXGI_OUTPUT_DESC1 desc;
       if (FAILED(output.As(&screen)) || FAILED(screen->GetDesc1(&desc)) || desc.Monitor != monitor) continue;
-      if (desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) brightest_ = std::max(desc.MaxLuminance, 80.0f);
-      REXLOG_INFO("D3D12HdrOutput: the screen shows {}, {} bits, up to {:.0f} nits",
-                  brightest_ ? "HDR" : "no HDR (off in Windows?)", desc.BitsPerColor, desc.MaxLuminance);
+      if (desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) brightest = std::max(desc.MaxLuminance, 80.0f);
+      REXLOG_INFO("D3D12HdrOutput: the screen shows {}, {} bits, up to {:.0f} nits, the whole of it {:.0f}; white in Windows {:.0f}",
+                  brightest ? "HDR" : "no HDR (off in Windows?)", desc.BitsPerColor, desc.MaxLuminance,
+                  desc.MaxFullFrameLuminance, windows_white.load());
     }
   }
 }
@@ -122,16 +163,11 @@ void D3D12HdrOutput::FindScreen() {
 void D3D12HdrOutput::Show(ID3D12GraphicsCommandList* list, ID3D12Resource* buffer,
                           D3D12_CPU_DESCRIPTOR_HANDLE buffer_target) {
   FindScreen();
-  const float white = float(REXCVAR_GET(hdr_white)), set_peak = float(REXCVAR_GET(hdr_peak));
-  const float peak = set_peak ? set_peak : brightest_;
-  if (white != set_white_ || set_peak != set_peak_) {
-    if (set_white_) test_until_ = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    set_white_ = white;
-    set_peak_ = set_peak;
-  }
-  const bool test = std::chrono::steady_clock::now() < test_until_;
-  const float screen[6] = {white / 80, brightest_ ? std::max(peak / white, 1.001f) : 1, test ? peak / 80 : 0, 0,
-                           float(width_), float(height_)};
+  const float set_white = float(REXCVAR_GET(hdr_white)), set_peak = float(REXCVAR_GET(hdr_peak));
+  const float white = std::max(set_white ? set_white : windows_white ? windows_white.load() : 200, 80.0f);
+  const float peak = set_peak ? set_peak : brightest.load();
+  const float screen[6] = {white / 80, brightest ? std::max(peak / white, 1.001f) : 1, peak_test ? peak / 80 : 0,
+                           float(REXCVAR_GET(hdr_gamma)) / 100, float(width_), float(height_)};
   const D3D12_RESOURCE_BARRIER before[] = {
       Change(picture_.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
       Change(buffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)};

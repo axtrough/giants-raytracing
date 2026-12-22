@@ -4,8 +4,6 @@
  */
 #pragma once
 
-#include <chrono>
-
 #include <dxgi1_6.h>
 
 #include <rex/ui/d3d12/d3d12_api.h>
@@ -17,6 +15,13 @@ class D3D12Provider;
 // The setting hdr as it was at the start. With it everything is painted into a float picture, colours as they
 // are shown, where values above 1 are brighter than white, and that goes to the screen in the end.
 bool Hdr();
+
+// For a calibration. In nits; brightest is 0 while HDR is off in Windows.
+struct HdrScreen {
+  float brightest, windows_white;
+};
+HdrScreen GetHdrScreen();
+void ShowHdrPeakTest(bool on);  // a square in the upper middle, see hdr_output.hlsl
 
 class D3D12HdrOutput {
  public:
@@ -41,9 +46,6 @@ class D3D12HdrOutput {
   HWND window_ = nullptr;
   HMONITOR monitor_ = nullptr;
   Microsoft::WRL::ComPtr<IDXGIFactory1> factory_;  // tells when the screens have changed
-  float brightest_ = 0;  // nits, 0: no HDR
-  float set_white_ = 0, set_peak_ = 0;
-  std::chrono::steady_clock::time_point test_until_;  // the test picture, after one of these has been changed
 };
 
 }  // namespace rex::ui::d3d12
