@@ -705,6 +705,11 @@ class D3D12CommandProcessor : public CommandProcessor {
   // Unsubmitted barrier batch.
   std::vector<D3D12_RESOURCE_BARRIER> barriers_;
 
+  // The picture of another renderer shown at the last swap, see d3d12_other_picture.h. While there is one, the
+  // guest's own draws and resolves are left out: nobody sees them.
+  // shortcut: what the guest draws only once, into a texture, in that time is missing once its picture is back.
+  Microsoft::WRL::ComPtr<ID3D12Resource> other_picture_shown_;
+
   // <Submission where requested, resource>, sorted by the submission number.
   std::deque<std::pair<uint64_t, ID3D12Resource*>> resources_for_deletion_;
 

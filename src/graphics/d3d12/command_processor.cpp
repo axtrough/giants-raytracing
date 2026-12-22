@@ -2229,6 +2229,9 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
   // Another renderer in this process may have a picture of its own, shown in its own size.
   Microsoft::WRL::ComPtr<ID3D12Resource> other_picture =
       ui::d3d12::TakeOtherPicture(GetD3D12Provider().GetDevice());
+  // This frame's draws were left out if there was one before: once more that one, the guest's next frame is whole.
+  std::swap(other_picture, other_picture_shown_);
+  if (other_picture_shown_) other_picture = other_picture_shown_;
   if (other_picture) {
     const D3D12_RESOURCE_DESC other_desc = other_picture->GetDesc();
     guest_output_width = uint32_t(other_desc.Width);
@@ -3052,6 +3055,15 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   }
   bool memexport_used_pixel = pixel_shader && (pixel_shader->memexport_eM_written() != 0);
   bool memexport_used = memexport_used_vertex || memexport_used_pixel;
+
+  if (other_picture_shown_ && !memexport_used) {
+    if (!active_occlusion_query_.valid) return true;
+    static bool query_logged = false;
+    if (!query_logged) {
+      query_logged = true;
+      REXGPU_WARN("The guest counts the visible samples of a draw while its picture is not drawn: it sees them all");
+    }
+  }
 
   if (!BeginSubmission(true)) {
     return false;
@@ -3890,6 +3902,7 @@ bool D3D12CommandProcessor::IssueCopy() {
   rt_draws_since_copy_ = 0;
   ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(d3d12_readback_resolve));
   if (readback_mode == ReadbackResolveMode::kDisabled) {
+    if (other_picture_shown_) return true;
     uint32_t written_address, written_length;
     bool written_scaled = true;
     if (!render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_, written_address,
