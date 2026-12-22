@@ -41,6 +41,7 @@
 #include <rex/logging.h>
 #include <rex/memory/utils.h>
 #include <rex/graphics/video_mode_util.h>
+#include <rex/ui/d3d12/d3d12_other_picture.h>
 #include <rex/ui/d3d12/d3d12_presenter.h>
 #include <rex/ui/d3d12/d3d12_util.h>
 
@@ -2225,6 +2226,15 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
     }
   }
 
+  // Another renderer in this process may have a picture of its own, shown in its own size.
+  Microsoft::WRL::ComPtr<ID3D12Resource> other_picture =
+      ui::d3d12::TakeOtherPicture(GetD3D12Provider().GetDevice());
+  if (other_picture) {
+    const D3D12_RESOURCE_DESC other_desc = other_picture->GetDesc();
+    guest_output_width = uint32_t(other_desc.Width);
+    guest_output_height = other_desc.Height;
+  }
+
   system::X_VIDEO_MODE video_mode;
   kernel::xboxkrnl::VdQueryVideoMode(&video_mode);
   uint32_t display_width = std::max(uint32_t(1), uint32_t(video_mode.display_width));
@@ -2250,7 +2260,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
 
   presenter->RefreshGuestOutput(
       guest_output_width, guest_output_height, display_width, display_height,
-      [this, &swap_texture_srv_desc, frontbuffer_format, swap_texture_resource, guest_output_width,
+      [this, &swap_texture_srv_desc, &other_picture, frontbuffer_format, swap_texture_resource, guest_output_width,
        guest_output_height](ui::Presenter::GuestOutputRefreshContext& context) -> bool {
         const ui::d3d12::D3D12Provider& provider = GetD3D12Provider();
         ID3D12Device* device = provider.GetDevice();
@@ -2504,6 +2514,16 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
                       ui::d3d12::D3D12Presenter::kGuestOutputInternalState);
           PushTransitionBarrier(apply_gamma_dest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                 apply_gamma_dest_initial_state);
+        }
+
+        if (other_picture) {
+          PushTransitionBarrier(guest_output_resource, ui::d3d12::D3D12Presenter::kGuestOutputInternalState,
+                                D3D12_RESOURCE_STATE_COPY_DEST);
+          SubmitBarriers();
+          deferred_command_list_.D3DCopyResource(guest_output_resource, other_picture.Get());
+          PushTransitionBarrier(guest_output_resource, D3D12_RESOURCE_STATE_COPY_DEST,
+                                ui::d3d12::D3D12Presenter::kGuestOutputInternalState);
+          resources_for_deletion_.emplace_back(submission_current_, other_picture.Detach());
         }
 
         // rt_shadow_view: the shadow mask over the final image, to check it by eye.
