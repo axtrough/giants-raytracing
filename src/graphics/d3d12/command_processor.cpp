@@ -2071,6 +2071,10 @@ void D3D12CommandProcessor::OnGammaRampPWLValueWritten() {
 void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                                       uint32_t frontbuffer_height) {
   SCOPE_profile_cpu_f("gpu");
+  ShowLaterPicture();  // the guest was faster than its last frames
+  const auto swap_time = std::chrono::steady_clock::now();
+  swap_interval_ms_ += 0.2 * (std::clamp(std::chrono::duration<double, std::milli>(swap_time - last_swap_).count(), 1.0, 50.0) - swap_interval_ms_);
+  last_swap_ = swap_time;
   // Forget the requested vertex buffer ranges too, not only the in-sync bits: a draw with the same
   // fetch constant as before skips RequestRange, so pages the CPU rewrote in place since then
   // (the shared memory has invalidated them) were never uploaded again and the GPU kept drawing
@@ -2227,11 +2231,12 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
   }
 
   // Another renderer in this process may have a picture of its own, shown in its own size.
+  Microsoft::WRL::ComPtr<ID3D12Resource> picture_between;
   Microsoft::WRL::ComPtr<ID3D12Resource> other_picture =
-      ui::d3d12::TakeOtherPicture(GetD3D12Provider().GetDevice());
+      ui::d3d12::TakeOtherPicture(GetD3D12Provider().GetDevice(), &picture_between);
   // This frame's draws were left out if there was one before: once more that one, the guest's next frame is whole.
   std::swap(other_picture, other_picture_shown_);
-  if (other_picture_shown_) other_picture = other_picture_shown_;
+  if (other_picture_shown_) other_picture = picture_between ? picture_between : other_picture_shown_;
   if (other_picture) {
     const D3D12_RESOURCE_DESC other_desc = other_picture->GetDesc();
     guest_output_width = uint32_t(other_desc.Width);
@@ -2262,6 +2267,13 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
       display_width = guest_output_width;
       display_height = guest_output_height;
     }
+  }
+
+  if (picture_between && other_picture_shown_) {
+    later_picture_ = other_picture_shown_;
+    later_due_ = swap_time + std::chrono::microseconds(int64_t(swap_interval_ms_ * 500));
+    later_display_width_ = display_width;
+    later_display_height_ = display_height;
   }
 
   presenter->RefreshGuestOutput(
@@ -2589,6 +2601,42 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
   // End the frame even if did not present for any reason (the image refresher
   // was not called), to prevent leaking per-frame resources.
   EndSubmission(true);
+}
+
+std::chrono::milliseconds D3D12CommandProcessor::ServeWait() {
+  if (!later_picture_) return std::chrono::milliseconds::max();
+  const auto left = later_due_ - std::chrono::steady_clock::now();
+  // Windows waits a whole millisecond at least: rather a little early.
+  if (left >= std::chrono::milliseconds(1)) return std::chrono::duration_cast<std::chrono::milliseconds>(left);
+  ShowLaterPicture();
+  return std::chrono::milliseconds::max();
+}
+
+void D3D12CommandProcessor::ShowLaterPicture() {
+  Microsoft::WRL::ComPtr<ID3D12Resource> picture;
+  picture.Swap(later_picture_);
+  auto* const presenter = static_cast<ui::d3d12::D3D12Presenter*>(graphics_system_->presenter());
+  if (!picture || !other_picture_shown_ || !presenter || !BeginSubmission(true)) return;
+  const D3D12_RESOURCE_DESC desc = picture->GetDesc();
+  presenter->SetGuestOutputFormat(desc.Format);
+  presenter->RefreshGuestOutput(
+      uint32_t(desc.Width), desc.Height, later_display_width_, later_display_height_,
+      [&](ui::Presenter::GuestOutputRefreshContext& context) -> bool {
+        auto& output = static_cast<ui::d3d12::D3D12Presenter::D3D12GuestOutputRefreshContext&>(context);
+        context.SetIs8bpc(false);
+        PushTransitionBarrier(output.resource_uav_capable(), ui::d3d12::D3D12Presenter::kGuestOutputInternalState,
+                              D3D12_RESOURCE_STATE_COPY_DEST);
+        SubmitBarriers();
+        deferred_command_list_.D3DCopyResource(output.resource_uav_capable(), picture.Get());
+        PushTransitionBarrier(output.resource_uav_capable(), D3D12_RESOURCE_STATE_COPY_DEST,
+                              ui::d3d12::D3D12Presenter::kGuestOutputInternalState);
+        resources_for_deletion_.emplace_back(submission_current_, picture.Detach());
+        SubmitBarriers();
+        // The frame stays open: the guest's commands go on in it.
+        EndSubmission(false);
+        AwaitSubmitThreadJobs();  // the presenter's own commands come after these
+        return true;
+      });
 }
 
 void D3D12CommandProcessor::OnPrimaryBufferEnd() {

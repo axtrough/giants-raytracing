@@ -12,6 +12,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <functional>
@@ -189,6 +190,8 @@ class CommandProcessor {
 
   virtual void MakeCoherent();
   virtual void PrepareForWait();
+  // While there is nothing to execute: does what is due, and says for how long it can wait after it.
+  virtual std::chrono::milliseconds ServeWait() { return std::chrono::milliseconds::max(); }
   virtual void ReturnFromWait();
 
   uint32_t ExecutePrimaryBuffer(uint32_t start_index, uint32_t end_index);

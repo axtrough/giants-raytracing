@@ -709,6 +709,13 @@ class D3D12CommandProcessor : public CommandProcessor {
   // guest's own draws and resolves are left out: nobody sees them.
   // shortcut: what the guest draws only once, into a texture, in that time is missing once its picture is back.
   Microsoft::WRL::ComPtr<ID3D12Resource> other_picture_shown_;
+  // Its picture when one between it and the one before was shown first: due halfway to the next swap.
+  Microsoft::WRL::ComPtr<ID3D12Resource> later_picture_;
+  std::chrono::steady_clock::time_point later_due_, last_swap_;
+  double swap_interval_ms_ = 16;  // on average
+  uint32_t later_display_width_ = 0, later_display_height_ = 0;
+  void ShowLaterPicture();
+  std::chrono::milliseconds ServeWait() override;
 
   // <Submission where requested, resource>, sorted by the submission number.
   std::deque<std::pair<uint64_t, ID3D12Resource*>> resources_for_deletion_;

@@ -614,7 +614,7 @@ void CommandProcessor::WorkerThreadMain() {
       while (worker_running_ && !has_pending_fns_.load(std::memory_order_acquire) &&
              !HasReadBackRequest() && ring_generation_.load() == ring_generation_seen_ &&
              (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index)) {
-        rex::thread::Wait(write_ptr_index_event_.get(), REX_PLATFORM_WIN32);
+        rex::thread::Wait(write_ptr_index_event_.get(), REX_PLATFORM_WIN32, ServeWait());
         write_ptr_index = write_ptr_index_.load();
       }
       ReturnFromWait();
