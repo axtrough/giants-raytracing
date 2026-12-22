@@ -43,6 +43,8 @@
 #include <imgui.h>
 
 #include <algorithm>
+#include <chrono>
+#include <memory>
 #include <filesystem>
 #include <string_view>
 
@@ -412,13 +414,29 @@ void ReXApp::SetupOverlays(rex::ui::Presenter* presenter, rex::ui::ImmediateDraw
   // gated eager font upload in SetImmediateDrawer is skipped (font uploads
   // lazily on the first Draw instead).
   imgui_drawer_->SetPresenterAndImmediateDrawer(presenter, drawer);
-  rex::ui::RegisterBind("bind_debug_overlay", "F3", "Toggle debug overlay", [this] {
-    if (debug_overlay_) {
+  auto show_overlay = [this](bool show) {
+    if (!show) {
       debug_overlay_.reset();
-    } else {
+    } else if (!debug_overlay_) {
       debug_overlay_ =
           std::make_unique<ui::DebugOverlayDialog>(imgui_drawer_.get(), frame_stats_provider_);
     }
+  };
+  // Some games have a setting for it, whose menu sets it and then sends this key: the overlay follows the setting, the
+  // key right after a change does nothing more, and any other press changes the setting too.
+  auto followed = std::make_shared<std::chrono::steady_clock::time_point>();
+  if (rex::cvar::GetFlagInfo("show_fps")) {
+    rex::cvar::RegisterChangeCallback("show_fps", [this, show_overlay, followed](std::string_view, std::string_view value) {
+      const bool show = value == "true" || value == "1";
+      if (show == bool(debug_overlay_)) return;
+      show_overlay(show);
+      *followed = std::chrono::steady_clock::now();
+    });
+  }
+  rex::ui::RegisterBind("bind_debug_overlay", "F3", "Toggle debug overlay", [this, show_overlay, followed] {
+    if (std::chrono::steady_clock::now() - *followed < std::chrono::milliseconds(50)) return;
+    show_overlay(!debug_overlay_);
+    if (rex::cvar::GetFlagInfo("show_fps")) rex::cvar::SetFlagByName("show_fps", debug_overlay_ ? "true" : "false");
   });
   rex::ui::RegisterBind("bind_console", "Backtick", "Toggle console overlay", [this] {
     if (console_overlay_) {
@@ -588,6 +606,7 @@ void ReXApp::OnDestroy() {
 
   // Unregister overlay keybinds before destroying dialogs
   rex::ui::UnregisterBind("bind_debug_overlay");
+  rex::cvar::UnregisterChangeCallbacks("show_fps");
   rex::ui::UnregisterBind("bind_console");
   rex::ui::UnregisterBind("bind_settings");
   rex::ui::UnregisterBind("bind_achievements");
