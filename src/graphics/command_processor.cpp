@@ -1045,6 +1045,7 @@ uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t wr
       assert_always();
       break;
     }
+    ServeBetweenPackets();
   } while (reader.read_count());
 
   OnPrimaryBufferEnd();
@@ -1070,6 +1071,7 @@ bool CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
       assert_always();
       break;
     }
+    ServeBetweenPackets();
   } while (reader.read_count());
   return true;
 }

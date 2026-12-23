@@ -1582,10 +1582,19 @@ bool Presenter::InSurfaceOnMonitorFromUIThread() const {
 #endif  // XE_PLATFORM
 }
 
+uint64_t Presenter::guest_outputs_presented() const {
+  return guest_outputs_presented_.load(std::memory_order_relaxed);
+}
+
 Presenter::PaintResult Presenter::PaintAndPresent(bool execute_ui_drawers) {
   assert_false(execute_ui_drawers && !is_in_ui_thread_paint_);
   assert_true(surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable);
+  const uint64_t guest_output = guest_output_refresh_count_.load(std::memory_order_acquire);
   PaintResult result = PaintAndPresentImpl(execute_ui_drawers);
+  if ((result == PaintResult::kPresented || result == PaintResult::kPresentedSuboptimal) &&
+      last_guest_output_presented_.exchange(guest_output) != guest_output) {
+    ++guest_outputs_presented_;
+  }
   switch (result) {
     case PaintResult::kPresented:
       surface_paint_connection_was_optimal_at_successful_paint_ = true;

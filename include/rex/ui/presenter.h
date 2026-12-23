@@ -347,6 +347,10 @@ class Presenter {
   // them too.
   void PaintFromUIThread(bool force_paint = false);
 
+  // How many different guest outputs got to the screen, those another renderer makes between the guest's included.
+  // Not inline: with REX_HAS_FIDELITYFX_SDK, which only this library is built with, the members lie elsewhere.
+  uint64_t guest_outputs_presented() const;
+
   // Pass 0 as width or height to disable guest output until the next refresh
   // with an actual size. The display aspect ratio may be specified like 16:9 or
   // like 1280:720, both are accepted, for simplicity, the guest display size
@@ -961,6 +965,8 @@ class Presenter {
   // short fallback interval), so UI-only repaints don't present the same guest frame extra times
   // at uneven intervals between real guest frames.
   std::atomic<uint64_t> guest_output_refresh_count_{0};
+  // How many different ones of those got to the screen.
+  std::atomic<uint64_t> guest_outputs_presented_{0}, last_guest_output_presented_{0};
   // UI thread only.
   uint64_t ui_thread_last_presented_guest_output_refresh_count_ = 0;
   std::chrono::steady_clock::time_point ui_thread_last_present_time_{};

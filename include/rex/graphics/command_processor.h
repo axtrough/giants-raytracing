@@ -192,6 +192,8 @@ class CommandProcessor {
   virtual void PrepareForWait();
   // While there is nothing to execute: does what is due, and says for how long it can wait after it.
   virtual std::chrono::milliseconds ServeWait() { return std::chrono::milliseconds::max(); }
+  // Between two packets, for what cannot wait until there is nothing to execute.
+  virtual void ServeBetweenPackets() {}
   virtual void ReturnFromWait();
 
   uint32_t ExecutePrimaryBuffer(uint32_t start_index, uint32_t end_index);

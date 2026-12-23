@@ -43,7 +43,11 @@ void DebugOverlayDialog::OnDraw(ImGuiIO& io) {
                          ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize)) {
       const FrameStats stats = stats_provider_ ? stats_provider_() : FrameStats{};
       if (stats.frame_count > 0) {
-        ImGui::Text("%.0f FPS", stats.fps);
+        if (stats.shown_fps > 0) {
+          ImGui::Text("%.0f FPS (%.0f from the game)", stats.shown_fps, stats.fps);
+        } else {
+          ImGui::Text("%.0f FPS", stats.fps);
+        }
         if (REXCVAR_GET(debug_overlay_compact_stats)) {
           // One reading per drawn frame, the last five seconds: what a speedrunner's FPS counter shows (CoL #175).
           const auto now = std::chrono::steady_clock::now();

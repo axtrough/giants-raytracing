@@ -24,6 +24,7 @@ struct FrameStats {
   double frame_time_ms = 0;
   double fps = 0;
   uint64_t frame_count = 0;
+  double shown_fps = 0;  // with the pictures made between the game's; 0: there are none
 };
 
 class DebugOverlayDialog : public ImGuiDialog {

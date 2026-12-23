@@ -965,6 +965,12 @@ bool D3D12CommandProcessor::SetupContext() {
     REXGPU_ERROR("Failed to initialize base command processor context");
     return false;
   }
+  ui::d3d12::WhenOtherPictureSet([this] {
+    if (other_picture_waits_.exchange(true)) return;
+    CallInThread([this] {
+      if (other_picture_waits_.exchange(false)) ShowOtherPicture();
+    });
+  });
   InvalidateAllVertexBufferResidency();
   UpdateDebugMarkersEnabled();
 
@@ -1743,6 +1749,7 @@ bool D3D12CommandProcessor::SetupContext() {
 }
 
 void D3D12CommandProcessor::ShutdownContext() {
+  ui::d3d12::WhenOtherPictureSet(nullptr);
   AwaitAllQueueOperationsCompletion();
   ShutdownSubmitThread();
   InvalidateAllVertexBufferResidency();
@@ -2068,13 +2075,36 @@ void D3D12CommandProcessor::OnGammaRampPWLValueWritten() {
   gamma_ramp_pwl_up_to_date_ = false;
 }
 
+std::pair<uint32_t, uint32_t> D3D12CommandProcessor::DisplaySize(uint32_t guest_output_width,
+                                                                 uint32_t guest_output_height) {
+  system::X_VIDEO_MODE video_mode;
+  kernel::xboxkrnl::VdQueryVideoMode(&video_mode);
+  uint32_t display_width = std::max(uint32_t(1), uint32_t(video_mode.display_width));
+  uint32_t display_height = std::max(uint32_t(1), uint32_t(video_mode.display_height));
+  if (REXCVAR_GET(present_use_actual_aspect)) {
+    // NOT guest_output_width/height: those are the guest's own internal render-target
+    // dimensions (from the swap packet), not the real host window size -- using them here
+    // would just substitute one guest-side aspect source for another. The 'resolution' cvar
+    // is the actual configured window size (the same source the camera-FOV hook uses), so
+    // anchor both fixes to the same ground truth.
+    int32_t configured_width = 0;
+    int32_t configured_height = 0;
+    if (rex::graphics::video_mode_util::TryParseResolutionPreset(
+            REXCVAR_GET(resolution), configured_width, configured_height) &&
+        configured_width > 0 && configured_height > 0) {
+      display_width = uint32_t(configured_width);
+      display_height = uint32_t(configured_height);
+    } else {
+      display_width = guest_output_width;
+      display_height = guest_output_height;
+    }
+  }
+  return {display_width, display_height};
+}
+
 void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                                       uint32_t frontbuffer_height) {
   SCOPE_profile_cpu_f("gpu");
-  ShowLaterPicture();  // the guest was faster than its last frames
-  const auto swap_time = std::chrono::steady_clock::now();
-  swap_interval_ms_ += 0.2 * (std::clamp(std::chrono::duration<double, std::milli>(swap_time - last_swap_).count(), 1.0, 50.0) - swap_interval_ms_);
-  last_swap_ = swap_time;
   // Forget the requested vertex buffer ranges too, not only the in-sync bits: a draw with the same
   // fetch constant as before skips RequestRange, so pages the CPU rewrote in place since then
   // (the shared memory has invalidated them) were never uploaded again and the GPU kept drawing
@@ -2230,55 +2260,23 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
     }
   }
 
-  // Another renderer in this process may have a picture of its own, shown in its own size.
-  Microsoft::WRL::ComPtr<ID3D12Resource> picture_between;
+  // Another renderer in this process may have a picture of its own: shown when it is made, not here. This frame's
+  // draws were left out if there was one before: the guest's next frame is whole.
   Microsoft::WRL::ComPtr<ID3D12Resource> other_picture =
-      ui::d3d12::TakeOtherPicture(GetD3D12Provider().GetDevice(), &picture_between);
-  // This frame's draws were left out if there was one before: once more that one, the guest's next frame is whole.
+      ui::d3d12::TakeOtherPicture(GetD3D12Provider().GetDevice());
   std::swap(other_picture, other_picture_shown_);
-  if (other_picture_shown_) other_picture = picture_between ? picture_between : other_picture_shown_;
-  if (other_picture) {
-    const D3D12_RESOURCE_DESC other_desc = other_picture->GetDesc();
-    guest_output_width = uint32_t(other_desc.Width);
-    guest_output_height = other_desc.Height;
+  if (other_picture || other_picture_shown_) {
+    EndSubmission(true);
+    return;
   }
-  const DXGI_FORMAT guest_output_format =
-      other_picture ? other_picture->GetDesc().Format : ui::d3d12::D3D12Presenter::kGuestOutputFormat;
+  const DXGI_FORMAT guest_output_format = ui::d3d12::D3D12Presenter::kGuestOutputFormat;
   static_cast<ui::d3d12::D3D12Presenter*>(presenter)->SetGuestOutputFormat(guest_output_format);
 
-  system::X_VIDEO_MODE video_mode;
-  kernel::xboxkrnl::VdQueryVideoMode(&video_mode);
-  uint32_t display_width = std::max(uint32_t(1), uint32_t(video_mode.display_width));
-  uint32_t display_height = std::max(uint32_t(1), uint32_t(video_mode.display_height));
-  if (REXCVAR_GET(present_use_actual_aspect)) {
-    // NOT guest_output_width/height: those are the guest's own internal render-target
-    // dimensions (from the swap packet), not the real host window size -- using them here
-    // would just substitute one guest-side aspect source for another. The 'resolution' cvar
-    // is the actual configured window size (the same source the camera-FOV hook uses), so
-    // anchor both fixes to the same ground truth.
-    int32_t configured_width = 0;
-    int32_t configured_height = 0;
-    if (rex::graphics::video_mode_util::TryParseResolutionPreset(
-            REXCVAR_GET(resolution), configured_width, configured_height) &&
-        configured_width > 0 && configured_height > 0) {
-      display_width = uint32_t(configured_width);
-      display_height = uint32_t(configured_height);
-    } else {
-      display_width = guest_output_width;
-      display_height = guest_output_height;
-    }
-  }
-
-  if (picture_between && other_picture_shown_) {
-    later_picture_ = other_picture_shown_;
-    later_due_ = swap_time + std::chrono::microseconds(int64_t(swap_interval_ms_ * 500));
-    later_display_width_ = display_width;
-    later_display_height_ = display_height;
-  }
+  const auto [display_width, display_height] = DisplaySize(guest_output_width, guest_output_height);
 
   presenter->RefreshGuestOutput(
       guest_output_width, guest_output_height, display_width, display_height,
-      [this, &swap_texture_srv_desc, &other_picture, guest_output_format, frontbuffer_format, swap_texture_resource, guest_output_width,
+      [this, &swap_texture_srv_desc, guest_output_format, frontbuffer_format, swap_texture_resource, guest_output_width,
        guest_output_height](ui::Presenter::GuestOutputRefreshContext& context) -> bool {
         const ui::d3d12::D3D12Provider& provider = GetD3D12Provider();
         ID3D12Device* device = provider.GetDevice();
@@ -2534,16 +2532,6 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
                                 apply_gamma_dest_initial_state);
         }
 
-        if (other_picture) {
-          PushTransitionBarrier(guest_output_resource, ui::d3d12::D3D12Presenter::kGuestOutputInternalState,
-                                D3D12_RESOURCE_STATE_COPY_DEST);
-          SubmitBarriers();
-          deferred_command_list_.D3DCopyResource(guest_output_resource, other_picture.Get());
-          PushTransitionBarrier(guest_output_resource, D3D12_RESOURCE_STATE_COPY_DEST,
-                                ui::d3d12::D3D12Presenter::kGuestOutputInternalState);
-          resources_for_deletion_.emplace_back(submission_current_, other_picture.Detach());
-        }
-
         // rt_shadow_view: the shadow mask over the final image, to check it by eye.
         const int32_t rt_view_mode = REXCVAR_GET(rt_shadow_view);
         if (rt_view_mode > 0 && rt_shadow_pass_ && rt_shadow_pass_->mask() &&
@@ -2612,15 +2600,63 @@ std::chrono::milliseconds D3D12CommandProcessor::ServeWait() {
   return std::chrono::milliseconds::max();
 }
 
+void D3D12CommandProcessor::ServeBetweenPackets() {
+  // The game's commands keep this thread busy for milliseconds: pictures would come late, or two at once.
+  if (other_picture_waits_.load(std::memory_order_relaxed) && other_picture_shown_ && other_picture_waits_.exchange(false)) {
+    ShowOtherPicture();
+  }
+  if (later_picture_ && std::chrono::steady_clock::now() >= later_due_) ShowLaterPicture();
+}
+
+void D3D12CommandProcessor::ShowOtherPicture() {
+  Microsoft::WRL::ComPtr<ID3D12Resource> between;
+  auto picture = ui::d3d12::TakeOtherPicture(GetD3D12Provider().GetDevice(), &between);
+  if (!picture) return;  // the guest's own again, from its next whole frame on: IssueSwap
+  ShowLaterPicture();    // the other renderer was faster than before
+  const auto now = std::chrono::steady_clock::now();
+  const double since = std::chrono::duration<double, std::milli>(now - last_picture_).count();
+  picture_interval_ms_ += 0.2 * (std::clamp(since, 1.0, 50.0) - picture_interval_ms_);
+  last_picture_ = now;
+  other_picture_shown_ = picture;
+  if (between) {
+    later_picture_ = picture;
+    later_due_ = now + std::chrono::microseconds(int64_t(picture_interval_ms_ * 500));
+  }
+  ui::d3d12::OtherPictureIsShown(between != nullptr);
+  ShowPicture(between ? between : picture);
+}
+
 void D3D12CommandProcessor::ShowLaterPicture() {
   Microsoft::WRL::ComPtr<ID3D12Resource> picture;
   picture.Swap(later_picture_);
+  if (!picture || !other_picture_shown_) return;
+  ui::d3d12::OtherPictureIsShown(false);
+  ShowPicture(std::move(picture));
+  const auto now = std::chrono::steady_clock::now();
+  ++between_shown_;
+  later_late_ms_ += std::max(std::chrono::duration<double, std::milli>(now - later_due_).count(), 0.0);
+  const double seconds = std::chrono::duration<double>(now - between_logged_).count();
+  if (seconds < 5) return;
+  auto* const presenter = graphics_system_->presenter();
+  const uint64_t presented = presenter ? presenter->guest_outputs_presented() : 0;
+  if (seconds < 10) {
+    REXLOG_INFO("Frame generation: {:.1f} pictures a second made, {:.1f} of all on the screen, {:.2f} ms late on average",
+                between_shown_ / seconds, double(presented - presented_before_) / seconds, later_late_ms_ / between_shown_);
+  }
+  between_shown_ = 0;
+  later_late_ms_ = 0;
+  presented_before_ = presented;
+  between_logged_ = now;
+}
+
+void D3D12CommandProcessor::ShowPicture(Microsoft::WRL::ComPtr<ID3D12Resource> picture) {
   auto* const presenter = static_cast<ui::d3d12::D3D12Presenter*>(graphics_system_->presenter());
-  if (!picture || !other_picture_shown_ || !presenter || !BeginSubmission(true)) return;
+  if (!presenter || !BeginSubmission(true)) return;
   const D3D12_RESOURCE_DESC desc = picture->GetDesc();
+  const auto [display_width, display_height] = DisplaySize(uint32_t(desc.Width), desc.Height);
   presenter->SetGuestOutputFormat(desc.Format);
   presenter->RefreshGuestOutput(
-      uint32_t(desc.Width), desc.Height, later_display_width_, later_display_height_,
+      uint32_t(desc.Width), desc.Height, display_width, display_height,
       [&](ui::Presenter::GuestOutputRefreshContext& context) -> bool {
         auto& output = static_cast<ui::d3d12::D3D12Presenter::D3D12GuestOutputRefreshContext&>(context);
         context.SetIs8bpc(false);

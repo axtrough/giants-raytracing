@@ -709,13 +709,24 @@ class D3D12CommandProcessor : public CommandProcessor {
   // guest's own draws and resolves are left out: nobody sees them.
   // shortcut: what the guest draws only once, into a texture, in that time is missing once its picture is back.
   Microsoft::WRL::ComPtr<ID3D12Resource> other_picture_shown_;
-  // Its picture when one between it and the one before was shown first: due halfway to the next swap.
+  // Its picture when one between it and the one before was shown first: due halfway to the next one.
   Microsoft::WRL::ComPtr<ID3D12Resource> later_picture_;
-  std::chrono::steady_clock::time_point later_due_, last_swap_;
-  double swap_interval_ms_ = 16;  // on average
-  uint32_t later_display_width_ = 0, later_display_height_ = 0;
+  std::chrono::steady_clock::time_point later_due_, last_picture_;
+  double picture_interval_ms_ = 16;  // on average
+  std::atomic<bool> other_picture_waits_{false};
+  void ShowOtherPicture();
   void ShowLaterPicture();
+  void ShowPicture(Microsoft::WRL::ComPtr<ID3D12Resource> picture);
+  // In proportion to each other, for a picture of this size.
+  static std::pair<uint32_t, uint32_t> DisplaySize(uint32_t width, uint32_t height);
   std::chrono::milliseconds ServeWait() override;
+  void ServeBetweenPackets() override;
+  // For the log, since the last line: the pictures between two, how late the ones after them came, and what the
+  // window had presented by then.
+  uint32_t between_shown_ = 0;
+  double later_late_ms_ = 0;
+  uint64_t presented_before_ = 0;
+  std::chrono::steady_clock::time_point between_logged_;
 
   // <Submission where requested, resource>, sorted by the submission number.
   std::deque<std::pair<uint64_t, ID3D12Resource*>> resources_for_deletion_;

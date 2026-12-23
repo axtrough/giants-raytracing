@@ -10,12 +10,34 @@ namespace rex::ui::d3d12 {
 namespace {
 std::mutex mutex;
 Microsoft::WRL::ComPtr<ID3D12Resource> current, current_between;
+std::mutex tell_mutex;
+std::function<void()> tell_set;
+std::function<void(bool)> tell_shown;
 }  // namespace
 
 void SetOtherPicture(ID3D12Resource* picture, ID3D12Resource* between) {
-  std::lock_guard lock(mutex);
-  current = picture;
-  current_between = between;
+  {
+    std::lock_guard lock(mutex);
+    current = picture;
+    current_between = between;
+  }
+  std::lock_guard lock(tell_mutex);
+  if (tell_set) tell_set();
+}
+
+void WhenOtherPictureSet(std::function<void()> tell) {
+  std::lock_guard lock(tell_mutex);
+  tell_set = std::move(tell);
+}
+
+void BeforeOtherPictureShown(std::function<void(bool between)> tell) {
+  std::lock_guard lock(tell_mutex);
+  tell_shown = std::move(tell);
+}
+
+void OtherPictureIsShown(bool between) {
+  std::lock_guard lock(tell_mutex);
+  if (tell_shown) tell_shown(between);
 }
 
 Microsoft::WRL::ComPtr<ID3D12Resource> TakeOtherPicture(ID3D12Device* device,
