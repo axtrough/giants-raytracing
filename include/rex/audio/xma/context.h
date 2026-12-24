@@ -14,6 +14,8 @@
 #include <array>
 #include <atomic>
 #include <mutex>
+#include <span>
+#include <vector>
 
 #include <rex/kernel.h>
 #include <rex/memory.h>
@@ -213,6 +215,12 @@ class XmaContext {
   void Disable();
   void Release();
 
+  // What of a voice is not in guest memory, for a saved state of the whole game (XmaDecoder::Save). The codec's own
+  // history is not in it: it opens anew, and the first block after it lacks the overlap with the one before.
+  void Save(std::vector<uint8_t>& to);
+  // False if there is too little; from goes on after what was read.
+  bool Restore(std::span<const uint8_t>& from);
+
   memory::Memory* memory() const { return memory_; }
 
   uint32_t id() { return id_; }
@@ -272,6 +280,24 @@ class XmaContext {
                           uint8_t* context_ptr);
 
   static void ConvertFrame(const uint8_t** samples, bool is_two_channel, uint8_t* output_buffer);
+
+  template <typename Do>
+  void EachSavedField(Do&& what) {
+    what(input_buffer_);
+    what(xma_frame_);
+    what(raw_frame_);
+    what(decoded_frame_);
+    what(carry_frame_);
+    what(remaining_subframe_blocks_in_output_buffer_);
+    what(current_frame_remaining_subframes_);
+    what(loop_frame_output_limit_);
+    what(loop_start_skip_pending_);
+    what(carry_valid_);
+    what(pending_output_limit_);
+    what(pending_start_skip_);
+    what(input_end_pending_);
+    what(next_buffer_packet_);
+  }
 
   memory::Memory* memory_ = nullptr;
   std::unique_ptr<rex::thread::Event> work_completion_event_;

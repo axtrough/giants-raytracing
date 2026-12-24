@@ -160,6 +160,15 @@ uint64_t Clock::QueryGuestTickCount() {
   return guest_tick_count;
 }
 
+void Clock::AdvanceGuestTickCount(uint64_t ticks) {
+  uint64_t numerator = 10000000;  // as in QueryGuestSystemTimeOffset
+  uint64_t denominator = guest_tick_frequency_;
+  reduce_fraction(numerator, denominator);
+  std::lock_guard<std::mutex> lock(tick_mutex_);
+  last_guest_tick_count_ += ticks;
+  guest_system_time_base_ -= ticks * numerator / denominator;
+}
+
 uint64_t Clock::QueryGuestSystemTime() {
   if (REXCVAR_GET(clock_no_scaling)) {
     return Clock::QueryHostSystemTime();

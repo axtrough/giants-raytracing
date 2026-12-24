@@ -236,6 +236,33 @@ void XmaContext::Release() {
   std::memset(context_ptr, 0, sizeof(XMA_CONTEXT_DATA));
 }
 
+void XmaContext::Save(std::vector<uint8_t>& to) {
+  std::lock_guard<std::mutex> lock(lock_);
+  to.push_back(is_enabled());
+  EachSavedField([&](const auto& field) {
+    const auto* bytes = reinterpret_cast<const uint8_t*>(&field);
+    to.insert(to.end(), bytes, bytes + sizeof(field));
+  });
+}
+
+bool XmaContext::Restore(std::span<const uint8_t>& from) {
+  std::lock_guard<std::mutex> lock(lock_);
+  size_t size = 1;
+  EachSavedField([&](const auto& field) { size += sizeof(field); });
+  if (from.size() < size) {
+    return false;
+  }
+  ResetDecoderState();
+  set_is_allocated(true);
+  set_is_enabled(from[0] != 0);
+  from = from.subspan(1);
+  EachSavedField([&](auto& field) {
+    std::memcpy(&field, from.data(), sizeof(field));
+    from = from.subspan(sizeof(field));
+  });
+  return true;
+}
+
 void XmaContext::SwapInputBuffer(XMA_CONTEXT_DATA* data) {
   if (data->current_buffer == 0) {
     data->input_buffer_0_valid = 0;

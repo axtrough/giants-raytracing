@@ -14,6 +14,8 @@
 #include <atomic>
 #include <mutex>
 #include <queue>
+#include <span>
+#include <vector>
 
 #include <rex/audio/xma/context.h>
 #include <rex/audio/xma/register_file.h>
@@ -52,6 +54,11 @@ class XmaDecoder {
   bool is_paused() const { return paused_; }
   void Pause();
   void Resume();
+
+  // The voices in use, for a saved state of the whole game. Only while paused, with the game's threads at rest; guest
+  // memory is the caller's. Restore leaves everything as it was and returns false if that is not what Save wrote.
+  std::vector<uint8_t> Save();
+  bool Restore(std::span<const uint8_t> from);
 
  protected:
   int GetContextId(uint32_t guest_ptr);

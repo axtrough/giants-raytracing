@@ -71,6 +71,8 @@ class Clock {
   // Queries the current guest tick count, accounting for frequency adjustment
   // and scaling.
   static uint64_t QueryGuestTickCount();
+  // Sets the guest tick count forward, for a saved state of a run that had gone on for longer. The date stays.
+  static void AdvanceGuestTickCount(uint64_t ticks);
   // Queries the guest time, in FILETIME format, accounting for scaling.
   static uint64_t QueryGuestSystemTime();
   // Queries the milliseconds since the guest began, accounting for scaling.

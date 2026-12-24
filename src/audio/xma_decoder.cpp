@@ -354,6 +354,53 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
   }
 }
 
+std::vector<uint8_t> XmaDecoder::Save() {
+  std::vector<uint8_t> to;
+  for (XmaContext& context : contexts_) {
+    to.push_back(context.is_allocated());
+    if (context.is_allocated()) {
+      context.Save(to);
+    }
+  }
+  return to;
+}
+
+bool XmaDecoder::Restore(std::span<const uint8_t> from) {
+  const size_t voice = [this] {
+    std::vector<uint8_t> one;
+    contexts_[0].Save(one);
+    return one.size();
+  }();
+  std::span<const uint8_t> check = from;
+  for (uint32_t i = 0; i < kContextCount; ++i) {
+    const size_t size = check.empty() ? 0 : 1 + (check[0] ? voice : 0);
+    if (!size || check.size() < size) {
+      return false;
+    }
+    check = check.subspan(size);
+  }
+  if (!check.empty()) {
+    return false;
+  }
+  auto& free = context_bitmap_.data();
+  for (uint32_t i = 0; i < kContextCount; ++i) {
+    const bool allocated = from[0] != 0;
+    from = from.subspan(1);
+    const uint64_t bit = uint64_t(1) << (63 - i % 64);  // set: free, as in BitMap
+    if (allocated) {
+      contexts_[i].Restore(from);
+      free[i / 64] &= ~bit;
+    } else {
+      if (contexts_[i].is_allocated()) {
+        contexts_[i].Release();
+      }
+      free[i / 64] |= bit;
+    }
+  }
+  work_event_->Set();  // for the voices that were about to be decoded
+  return true;
+}
+
 void XmaDecoder::Pause() {
   if (paused_) {
     return;
