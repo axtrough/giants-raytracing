@@ -443,6 +443,8 @@ object_ref<XObject> XObject::GetNativeObject(KernelState* kernel_state, void* na
     // Stash pointer in struct.
     // FIXME: This assumes the object contains a dispatch header (some don't!)
     StashHandle(header, object->handle());
+    // Where the guest has it, to tell it from others of its kind. Not ours to free (allocated_guest_object_ stays false).
+    object->guest_object_ptr_ = kernel_state->memory()->HostToGuestVirtual(native_ptr);
 
     return object_ref<XObject>(object);
   }
